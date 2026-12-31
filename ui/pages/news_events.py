@@ -23,6 +23,9 @@ _PATTERNS = {
 _EXPECTED = {"company": "Keeps going", "company_moderate": "Keeps going", "launch": "Falls",
              "banks_after_rise": "Falls", "rise_talk": "Lags"}
 _FEW = 20            # fewer cases than this prove little, whatever their average
+# The second step recalculates this tab; without it the new headlines wait for the daily update.
+_COLLECT = ("Headlines are not downloaded automatically. Run this in the project folder, then reload the page:\n\n"
+            "```bash\n.venv/bin/python scripts/collect_news.py && .venv/bin/python news_signals.py\n```")
 _CALLS = {"cut": "a cut", "hold": "no change", "rise": "a rise"}
 
 
@@ -90,11 +93,9 @@ def _freshness(report: dict) -> None:
     st.caption(f"Prices up to {report['bar_at']}, headlines up to {until or 'never'}. News does not change "
                "the UP/DOWN trends: in testing it did not improve them.")
     if until is None:
-        st.warning("No headlines collected yet, so company signals cannot appear. "
-                   "Run `python scripts/collect_news.py`.")
+        st.warning("No headlines collected yet, so company signals cannot appear. " + _COLLECT)
     elif (date.fromisoformat(report["bar_at"]) - date.fromisoformat(until)).days > 0:
-        st.warning(f"Headlines stop at {until}. Newer company signals are missing until you run "
-                   "`python scripts/collect_news.py`.")
+        st.warning(f"Headlines stop at {until}, so newer company signals are missing. " + _COLLECT)
 
 
 def _companies(report: dict, records: dict) -> None:

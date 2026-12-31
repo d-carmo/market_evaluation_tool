@@ -240,7 +240,8 @@ Company accounts come from SEC filings and refresh weekly (the first download ta
 - **Crypto launches** — a warning around new funds, futures and listings
 - **How the patterns have done** — five-year record, and a log of every new case with its result
 
-It needs fresh headlines: run `python scripts/collect_news.py` daily. Dates live in `market_events.csv`,
+Headlines are not downloaded automatically. Run this daily, then reload the page:
+`python scripts/collect_news.py && python news_signals.py`. Dates live in `market_events.csv`,
 which you can edit; add crypto launches there. Fed outcomes are filled in from the Fed's website. Add the
 next year's report and meeting dates each December. By hand: `python news_signals.py`.
 

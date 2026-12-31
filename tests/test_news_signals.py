@@ -3,6 +3,7 @@ import sqlite3
 
 import numpy as np
 import pandas as pd
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -10,6 +11,7 @@ from news_signals import company_mentions, read_headlines
 from prediction.news_patterns import CASE_COLUMNS
 from storage.orm_models import Base
 from storage.repository import NewsCaseRepository
+from ui.pages import news_events
 from ui.pages.news_events import live_record, verdict
 
 
@@ -51,3 +53,13 @@ def test_verdicts():
     assert verdict({**good, "low": -0.001}) == verdict({**good, "low": -0.001, "n": 9}) == "Not reliable"
     assert verdict({**good, "n": 9}) == verdict({**good, "low": None}) == "Too few cases"
     assert verdict({"n": 0}) == "No cases yet"
+
+
+@pytest.mark.parametrize("until, warned", [("2027-01-05", False), ("2027-01-04", True), (None, True)])
+def test_old_headlines_show_the_command(monkeypatch, until, warned):
+    shown = []
+    monkeypatch.setattr(news_events.st, "caption", lambda text: None)
+    monkeypatch.setattr(news_events.st, "warning", shown.append)
+    news_events._freshness({"bar_at": "2027-01-05", "news_until": until})
+    assert len(shown) == warned
+    assert all("scripts/collect_news.py && .venv/bin/python news_signals.py" in text for text in shown)
