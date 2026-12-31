@@ -548,7 +548,7 @@ Walk-forward 2017-2026, model refit yearly, returns per holding period before co
 - The price cache ignored how much history was requested. Fixed.
 
 ## What the dashboard shows (2026-12-31)
-- A call with its chance, such as "Up 55%" (`prediction/odds.py`): how often the ticker rose over
+- A trend (UP/DOWN) with its probability in a separate column (`prediction/odds.py`): how often the ticker rose over
   as many days before, pulled strongly towards its market's share. It replaced the models' calls,
   whose confidence meant little: said 94%, right 51%. On the same past forecasts (95% range):
 
@@ -568,6 +568,19 @@ Walk-forward 2017-2026, model refit yearly, returns per holding period before co
   own trend, trained year by year on S&P 500 stocks since 2017 (-0.1 to 0.0 points).
 - Price ranges from `prediction/ranges.py`: 79 to 81% of outcomes inside for stocks, coins and
   commodities. The former bands held 59 to 80%, and the 3- and 7-day chart drew a fixed 3%.
+
+### Trend and probability rechecked (2026-12-31)
+
+All 52 stored values match an independent count from the prices. Replayed with only earlier data,
+for S&P 500 stocks since 2019 and the 13 listed coins with enough history since 2020, the trend was right:
+
+| | 3 days | 7 days | 30 days |
+|---|---|---|---|
+| Stocks | 53.7% | 54.4% | 57.1% |
+| Crypto | 50.3% | 49.7% | 48.8% |
+
+For stocks this equals always saying "up", so it does not help to choose between them. For crypto it
+is a coin toss. Adding today's trend and the past week's move made no measurable difference.
 
 ## Known limits
 

@@ -6,7 +6,7 @@ import logging
 import pandas as pd
 import streamlit as st
 
-from ui.formatting import call_text, display_price, range_text
+from ui.formatting import display_price, range_text, trend_and_probability
 
 from ui.api_client import APIClient
 
@@ -202,11 +202,11 @@ def render(client: APIClient) -> None:
             "Current $": display_price(p["current_price"]),
         }
         for h, n in parts:
-            row[f"{h}d call"] = call_text(p.get(f"{n}_chance_up"))
+            row[f"{h}d trend"], row[f"{h}d probability"] = trend_and_probability(p.get(f"{n}_chance_up"))
         for h, n in parts:
             row[f"{h}d usual range"] = range_text(p[f"{n}_low"], p[f"{n}_high"])
         for h, _ in parts:
-            row[f"{h}d models right"] = _pct(acc.get(h))
+            row[f"{h}d model accuracy"] = _pct(acc.get(h))
             row[f"{h}d Always-UP"] = _pct(up.get(h))
         rows.append({
             **row,
@@ -219,9 +219,8 @@ def render(client: APIClient) -> None:
     df = pd.DataFrame(rows)
 
     def _style_cell(val, col: str) -> str:
-        if col.endswith("call"):
-            colours = {"Up": "color: #00c853", "Down": "color: #d50000", "Even": "color: #ffa000"}
-            return colours.get(str(val).split(" ")[0], "")
+        if col.endswith("trend"):
+            return {"UP": "color: #00c853", "DOWN": "color: #d50000"}.get(val, "")
         return ""
 
     styled = df.style.apply(
@@ -234,12 +233,14 @@ def render(client: APIClient) -> None:
         on_select="rerun",
         selection_mode="single-row",
     )
-    st.caption("**Call:** the likelier direction and its chance, from how often this ticker and its "
-               "market rose over as many days before. A dash means the forecast is older than this "
-               "column. **Usual range:** about 4 in 5 outcomes end inside it, given how much the price moves "
+    st.caption("**Trend:** the likelier direction. **Probability:** how likely that direction is, from how "
+               "often this ticker and its market rose over as many days before; 50% is a coin toss. Neither "
+               "looks at news or recent moves. For stocks the probabilities held up on average in testing; "
+               "for crypto the trend was right only about half the time. A dash means the forecast is older than these "
+               "columns. **Usual range:** about 4 in 5 outcomes end inside it, given how much the price moves "
                "now. It shows risk, not direction. **7-day ranking:** place among S&P 500 stocks; the "
                "best 20 are under Top picks, with how far to trust them. **Valuation** is explained "
-               "under Strategies. **Models right** is how often the price models' own past calls, listed "
+               "under Strategies. **Model accuracy** is how often the price models' own past calls, listed "
                "under Forecasts, were right; compare it with **Always-UP**, what saying \"up\" every time would have scored. **Indicator "
                "signal** is not advice: past signals did no better than the ticker's average.")
     made = sorted(p["generated_at"][:16].replace("T", " ") for p in predictions)

@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from prediction.odds import _MARKET, chance_up
-from ui.formatting import call_text
+from ui.formatting import trend_and_probability
 
 
 def _prices(values, freq="D"):
@@ -35,6 +35,7 @@ def test_days_are_calendar_days():
     assert chance_up(weekdays, "stock", 3) == pytest.approx((rose + 0.535 * 3000) / (rose + 3000))
 
 
-@pytest.mark.parametrize("chance, text", [(0.55, "Up 55%"), (0.44, "Down 56%"), (0.502, "Even 50%"), (None, "—")])
-def test_call_text(chance, text):
-    assert call_text(chance) == text
+@pytest.mark.parametrize("chance, shown", [(0.55, ("UP", "55%")), (0.44, ("DOWN", "56%")),
+                                           (0.498, ("DOWN", "50%")), (None, ("—", "—"))])
+def test_trend_and_probability(chance, shown):
+    assert trend_and_probability(chance) == shown

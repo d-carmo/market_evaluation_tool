@@ -6,7 +6,7 @@ import logging
 import pandas as pd
 import streamlit as st
 
-from ui.formatting import call_text, display_price, price_text, range_text
+from ui.formatting import display_price, price_text, range_text, trend_and_probability
 
 from ui.api_client import APIClient
 from ui.components.candlestick import render_candlestick
@@ -94,9 +94,11 @@ def render(client: APIClient) -> None:
                    "— means the ticker is not ranked.")
     c2.metric("Current Price", price_text(current))
     for box, (days, n) in zip(others, parts):
-        box.metric(f"Next {days} days", call_text(prediction_data.get(f"{n}_chance_up")),
-                   help="The likelier direction and its chance, from how often this ticker and its "
-                        "market rose over as many days before.")
+        trend, probability = trend_and_probability(prediction_data.get(f"{n}_chance_up"))
+        box.metric(f"{days}-day trend", trend, help="The likelier direction, from how often this ticker "
+                   "and its market rose over as many days before.")
+        box.markdown(f"Probability **{probability}**", help="How likely that direction is; 50% is a coin "
+                     "toss. In testing, crypto trends were right only about half the time.")
         # a pair of dollar signs would be read as a formula
         box.caption("Usual range " + range_text(prediction_data[f"{n}_low"], prediction_data[f"{n}_high"])
                     .replace("$", "\\$"), help="About 4 in 5 outcomes end inside it.")
@@ -104,7 +106,7 @@ def render(client: APIClient) -> None:
             + (f" (right {right[days]:.0f}% of the time so far)" if days in right else "")
             for days, n in parts]
     st.caption("Price models' own calls: " + ", ".join(said) + ". They were right less often than the "
-               "calls above in testing.")
+               "trends above in testing.")
 
     st.caption(
         f"Indicator signal: {prediction_data['action']} (not advice: past signals did no better than "
@@ -188,8 +190,10 @@ def render(client: APIClient) -> None:
                         "Indicator signal": h["action"],
                         "Current $": display_price(h["current_price"]),
                         "Score": round(h["composite_score"], 3),
-                        **{f"{h[f'{n}_horizon']}d call": call_text(h.get(f"{n}_chance_up"))
-                           for n in ("short", "long", "extended") if h.get(f"{n}_horizon")},
+                        **{f"{h[f'{n}_horizon']}d {name}": value
+                           for n in ("short", "long", "extended") if h.get(f"{n}_horizon")
+                           for name, value in zip(("trend", "probability"),
+                                                  trend_and_probability(h.get(f"{n}_chance_up")))},
                         **{f"{h[f'{n}_horizon']}d range": range_text(h[f"{n}_low"], h[f"{n}_high"])
                            for n in ("short", "long", "extended") if h.get(f"{n}_horizon")},
                         "Model": h["model_used"],

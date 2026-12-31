@@ -17,11 +17,8 @@ def price_text(value: float) -> str:
     return f"${value:.2f}" if abs(value) >= 1 else f"${value:.4g}"
 
 
-def call_text(chance_up: float | None) -> str:
-    """The likelier direction and its chance, e.g. "Up 55%"."""
+def trend_and_probability(chance_up: float | None) -> tuple[str, str]:
+    """The likelier direction and how likely it is, e.g. ("DOWN", "56%")."""
     if chance_up is None:
-        return "—"
-    up = round(chance_up * 100)
-    if up == 50:
-        return "Even 50%"
-    return f"Up {up}%" if up > 50 else f"Down {100 - up}%"
+        return "—", "—"
+    return ("UP", f"{chance_up:.0%}") if chance_up >= 0.5 else ("DOWN", f"{1 - chance_up:.0%}")
