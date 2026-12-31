@@ -15,7 +15,7 @@ import numpy as np
 
 from data.exceptions import PredictionError
 from data.models import CompositeScore, EnrichedData, PriceForecast, PredictionResult
-from prediction.base import AbstractPredictor
+from prediction.base import AbstractPredictor, round_price
 from prediction.rf_trainer import RandomForestTrainer
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ class RFPredictor(AbstractPredictor):
             if feats is None:
                 break
 
-            proba = model.predict_proba(feats)[0].astype(np.float32)
+            proba = trainer.calibrated_proba(model, feats).astype(np.float32)
             label_idx = int(proba.argmax())
             direction = _DIRECTION_MAP[label_idx]
             confidence = float(proba[label_idx])
@@ -75,20 +75,21 @@ class RFPredictor(AbstractPredictor):
 
             forecasts.append(PriceForecast(
                 horizon_days=h,
-                low=round(low, 4),
-                mid=round(mid, 4),
-                high=round(high, 4),
+                low=round_price(low),
+                mid=round_price(mid),
+                high=round_price(high),
                 direction=direction,      # type: ignore[arg-type]
                 confidence=confidence,
             ))
 
-        if len(forecasts) == len(horizons):
+        if len(forecasts) >= min(2, len(horizons)):
             current = float(data.df["close"].dropna().iloc[-1])
             return PredictionResult(
                 ticker=data.ticker,
-                current_price=round(current, 4),
+                current_price=round_price(current),
                 short_forecast=forecasts[0],
                 long_forecast=forecasts[1] if len(forecasts) > 1 else forecasts[0],
+                extended_forecast=forecasts[2] if len(forecasts) > 2 else None,
                 model="rf",
             )
 

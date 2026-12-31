@@ -6,10 +6,13 @@ import logging
 import pandas as pd
 import streamlit as st
 
+from ui.formatting import call_text, display_price, price_text, range_text
+
 from ui.api_client import APIClient
 from ui.components.candlestick import render_candlestick
 from ui.components.forecast_chart import render_forecast_chart
 from ui.components.signal_table import render_signal_table
+from ui.pages.overview import stock_views
 
 logger = logging.getLogger(__name__)
 
@@ -75,28 +78,37 @@ def render(client: APIClient) -> None:
         return
 
     # ── Headline metrics ───────────────────────────────────────────────
-    short_dir = prediction_data["short_direction"]
-    long_dir  = prediction_data["long_direction"]
-    current   = prediction_data["current_price"]
-    short_delta = round(prediction_data["short_mid"] - current, 4)
-    long_delta  = round(prediction_data["long_mid"]  - current, 4)
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Action", prediction_data["action"])
-    c2.metric("Current Price", f"${current:.2f}")
-    c3.metric(
-        f"{prediction_data['short_horizon']}d Forecast · {short_dir}",
-        f"${prediction_data['short_mid']:.2f}",
-        delta=short_delta,
-    )
-    c4.metric(
-        f"{prediction_data['long_horizon']}d Forecast · {long_dir}",
-        f"${prediction_data['long_mid']:.2f}",
-        delta=long_delta,
-    )
+    current = prediction_data["current_price"]
+    extended_h = prediction_data.get("extended_horizon")
+    try:
+        right = {s["horizon_days"]: s["direction_accuracy_pct"] for s in client.accuracy_summary(ticker)
+                 if s["n_evaluated"] > 0}
+    except Exception as exc:
+        logger.error("Accuracy unavailable for %s: %s", ticker, exc)
+        right = {}
+    parts = [(prediction_data[f"{n}_horizon"], n) for n in ("short", "long", "extended")
+             if prediction_data.get(f"{n}_horizon")]
+    c1, c2, *others = st.columns([3, 2] + [3] * len(parts))
+    c1.metric("7-day ranking", stock_views(client)[0].get(ticker, "—"),
+              help="Place among S&P 500 stocks; see Top picks for how far to trust it. "
+                   "— means the ticker is not ranked.")
+    c2.metric("Current Price", price_text(current))
+    for box, (days, n) in zip(others, parts):
+        box.metric(f"Next {days} days", call_text(prediction_data.get(f"{n}_chance_up")),
+                   help="The likelier direction and its chance, from how often this ticker and its "
+                        "market rose over as many days before.")
+        # a pair of dollar signs would be read as a formula
+        box.caption("Usual range " + range_text(prediction_data[f"{n}_low"], prediction_data[f"{n}_high"])
+                    .replace("$", "\\$"), help="About 4 in 5 outcomes end inside it.")
+    said = [f"{days} days {prediction_data[f'{n}_direction']}"
+            + (f" (right {right[days]:.0f}% of the time so far)" if days in right else "")
+            for days, n in parts]
+    st.caption("Price models' own calls: " + ", ".join(said) + ". They were right less often than the "
+               "calls above in testing.")
 
     st.caption(
-        f"Model: {prediction_data['model_used']} · "
+        f"Indicator signal: {prediction_data['action']} (not advice: past signals did no better than "
+        f"average) · Model: {prediction_data['model_used']} · "
         f"Generated: {prediction_data['generated_at'][:16]}"
     )
     st.divider()
@@ -120,18 +132,26 @@ def render(client: APIClient) -> None:
             "short_forecast": {
                 "horizon_days": prediction_data["short_horizon"],
                 "mid":  prediction_data["short_mid"],
-                "low":  prediction_data.get("short_low",  prediction_data["short_mid"] * 0.97),
-                "high": prediction_data.get("short_high", prediction_data["short_mid"] * 1.03),
+                "low":  prediction_data["short_low"],
+                "high": prediction_data["short_high"],
                 "direction": prediction_data["short_direction"],
             },
             "long_forecast": {
                 "horizon_days": prediction_data["long_horizon"],
                 "mid":  prediction_data["long_mid"],
-                "low":  prediction_data.get("long_low",  prediction_data["long_mid"] * 0.97),
-                "high": prediction_data.get("long_high", prediction_data["long_mid"] * 1.03),
+                "low":  prediction_data["long_low"],
+                "high": prediction_data["long_high"],
                 "direction": prediction_data["long_direction"],
             },
         }
+        if extended_h:
+            pseudo_pred["extended_forecast"] = {
+                "horizon_days": extended_h,
+                "mid": prediction_data["extended_mid"],
+                "low": prediction_data.get("extended_low"),
+                "high": prediction_data.get("extended_high"),
+                "direction": prediction_data["extended_direction"],
+            }
 
         # Look up observed prices from accuracy records for this prediction
         observed: dict[int, float] = {}
@@ -165,11 +185,13 @@ def render(client: APIClient) -> None:
                 for h in history:
                     rows.append({
                         "Generated": h["generated_at"][:16],
-                        "Action": h["action"],
-                        "Current $": round(h["current_price"], 2),
+                        "Indicator signal": h["action"],
+                        "Current $": display_price(h["current_price"]),
                         "Score": round(h["composite_score"], 3),
-                        f"{h['short_horizon']}d Mid": round(h["short_mid"], 2),
-                        f"{h['long_horizon']}d Mid": round(h["long_mid"], 2),
+                        **{f"{h[f'{n}_horizon']}d call": call_text(h.get(f"{n}_chance_up"))
+                           for n in ("short", "long", "extended") if h.get(f"{n}_horizon")},
+                        **{f"{h[f'{n}_horizon']}d range": range_text(h[f"{n}_low"], h[f"{n}_high"])
+                           for n in ("short", "long", "extended") if h.get(f"{n}_horizon")},
                         "Model": h["model_used"],
                     })
                 st.dataframe(

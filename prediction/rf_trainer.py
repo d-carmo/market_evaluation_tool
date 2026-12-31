@@ -18,8 +18,9 @@ from pathlib import Path
 import numpy as np
 
 from data.exceptions import MLError
-from data.models import AccuracyRecord, EnrichedData
+from data.models import EnrichedData
 from prediction.trainer import (
+    SENTIMENT_FEATURES,
     TRAINING_FEATURES,
     _LABEL_MAP,
     _add_derived,
@@ -27,12 +28,21 @@ from prediction.trainer import (
     _get_lock,
     _safe_ticker_slug,
 )
+from prediction.labels import bar_dates
+from prediction.validation import apply_temperature, fit_temperature, purged_holdout
 
 logger = logging.getLogger(__name__)
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _three_class_proba(model, X: np.ndarray) -> np.ndarray:
+    """predict_proba with a column for every class, even ones absent from training."""
+    out = np.zeros((len(X), 3))
+    out[:, model.classes_.astype(int)] = model.predict_proba(X)
+    return out
 
 
 class RandomForestTrainer:
@@ -59,17 +69,36 @@ class RandomForestTrainer:
 
         sw = sample_weights if (sample_weights is not None and len(sample_weights) == len(y)) else None
 
-        model = RandomForestClassifier(
-            n_estimators=300,
-            max_depth=6,
-            min_samples_split=10,
-            min_samples_leaf=5,
-            class_weight="balanced",
-            n_jobs=-1,
-            random_state=42,
-        )
+        def new_model():
+            return RandomForestClassifier(
+                n_estimators=300,
+                max_depth=6,
+                min_samples_split=10,
+                min_samples_leaf=5,
+                class_weight="balanced",
+                n_jobs=-1,
+                random_state=42,
+            )
+
+        # Calibrate on a recent holdout, then refit on everything.
+        temperature = 1.0
+        labels = _build_labels(data.df["close"], self.horizon, self.threshold)
+        fit, hold = purged_holdout(bar_dates(labels.dropna().index), self.horizon)
+        if hold.any() and fit.sum() >= 60:
+            probe = new_model()
+            probe.fit(X[fit], y[fit], sample_weight=None if sw is None else sw[fit])
+            temperature = fit_temperature(_three_class_proba(probe, X[hold]), y[hold])
+
+        model = new_model()
         model.fit(X, y, sample_weight=sw)
+        model.temperature_ = temperature
         return model
+
+    @staticmethod
+    def calibrated_proba(model, features: np.ndarray) -> np.ndarray:
+        """Calibrated [DOWN, FLAT, UP] probabilities for one feature row."""
+        proba = _three_class_proba(model, features)[0]
+        return apply_temperature(proba, getattr(model, "temperature_", 1.0))
 
     def save(self, model, ticker: str) -> Path:
         """Save model via joblib; write SHA-256 sidecar for integrity."""
@@ -117,6 +146,7 @@ class RandomForestTrainer:
                     ticker,
                 )
             model = joblib.load(str(path))
+        model.n_jobs = 1   # one row at a time: starting threads costs more than it saves
 
         return model
 
@@ -130,62 +160,12 @@ class RandomForestTrainer:
             logger.warning("RF training failed for %s h=%d: %s", data.ticker, self.horizon, exc)
             return False
 
-    def retrain_with_feedback(
-        self,
-        data: EnrichedData,
-        accuracy_records: list[AccuracyRecord],
-        wrong_weight: float = 1.5,
-    ) -> bool:
-        """Retrain with accuracy feedback: up-weight historically wrong predictions.
-
-        Rejects feedback if overall correct rate is suspiciously low (< 20%).
-        """
-        import pandas as pd
-
-        X, y = self._build_dataset(data)
-        if X is None:
-            return False
-
-        df = self._prepare_df(data)
-        if df is None:
-            return False
-
-        sw = np.ones(len(y), dtype=float)
-
-        if accuracy_records:
-            correct_rate = sum(1 for r in accuracy_records if r.direction_correct) / len(accuracy_records)
-            if correct_rate < 0.20:
-                logger.warning(
-                    "RF accuracy feedback for %s has only %.1f%% correct — "
-                    "skipping retrain to avoid poisoning.",
-                    data.ticker, correct_rate * 100,
-                )
-                return False
-
-            dates = df.index.normalize()
-            for rec in accuracy_records:
-                if not rec.direction_correct:
-                    target = pd.Timestamp(rec.evaluated_at).normalize()
-                    if target.tzinfo is None and dates.tzinfo is not None:
-                        target = target.tz_localize("UTC")
-                    elif target.tzinfo is not None and dates.tzinfo is None:
-                        target = target.tz_localize(None)
-                    mask = (dates >= target - pd.Timedelta(days=3)) & (dates <= target)
-                    sw[mask[:len(sw)]] = wrong_weight
-
-        try:
-            model = self.train(data, sample_weights=sw)
-            self.save(model, data.ticker)
-            return True
-        except MLError as exc:
-            logger.warning("RF feedback retrain failed: %s", exc)
-            return False
-
     def extract_features(self, data: EnrichedData) -> np.ndarray | None:
         """Extract feature vector for the most recent row."""
         df = _add_derived(data.df)
         available = [c for c in TRAINING_FEATURES if c in df.columns]
-        if len(available) < len(TRAINING_FEATURES) * 0.8:
+        # Sentiment is optional and filled with 0.0 below, exactly as in training.
+        if any(c not in available for c in TRAINING_FEATURES if c not in SENTIMENT_FEATURES):
             return None
         row = df[available].dropna(how="all").iloc[-1:]
         if row.empty:

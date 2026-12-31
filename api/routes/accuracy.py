@@ -20,7 +20,10 @@ from api.schemas import (
     _validate_ticker,
 )
 from config import AppConfig
-from storage.repository import AccuracyRepository, PredictionRepository, TickerWeightsRepository
+from storage.repository import (
+    AccuracyRepository, PredictionRepository, TickerRepository, TickerWeightsRepository,
+    _detect_market_type,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["accuracy"])
@@ -33,11 +36,11 @@ def accuracy_summary(
     db: Session = Depends(get_db),
     config: AppConfig = Depends(get_config),
 ) -> list[AccuracySummarySchema]:
-    """Return direction accuracy and price error for both horizons."""
+    """Return direction accuracy and price error for every horizon."""
     ticker = _validate_ticker(ticker)
     acc_repo = AccuracyRepository(db)
     result = []
-    for horizon in (config.forecast_short, config.forecast_long):
+    for horizon in config.horizons:
         summary = acc_repo.summary(ticker, horizon)
         result.append(AccuracySummarySchema(**summary))
     return result
@@ -134,19 +137,21 @@ def retrain_ticker(
 ) -> RetrainResponse:
     """Retrain XGBoost for a specific ticker (and optional horizon)."""
     ticker = _validate_ticker(ticker)
+    market_type = TickerRepository(db).get_all_active().get(ticker) or _detect_market_type(ticker)
+    if config.method_for(market_type) == "pooled":
+        return RetrainResponse(
+            ticker=ticker, horizon=horizon or config.forecast_short, success=False,
+            message="This ticker uses a shared model; use POST /ml/train to retrain it")
     from data import fetch_all
     from data.cache import DataCache
     from features import build_features
     from prediction.trainer import XGBoostTrainer
-    from storage.repository import AccuracyRepository
-    from data.models import AccuracyRecord
 
     h = horizon or config.forecast_short
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
-    from storage.repository import TickerRepository
     tickers = TickerRepository(db).get_all_active()
     market_data = fetch_all({ticker: tickers.get(ticker, "stock")},
-                            config.historical_days, cache, 1)
+                            config.history, cache, 1)
 
     if ticker not in market_data:
         return RetrainResponse(ticker=ticker, horizon=h, success=False,
@@ -159,30 +164,15 @@ def retrain_ticker(
         return RetrainResponse(ticker=ticker, horizon=h, success=False,
                                message="Feature engineering failed")
 
-    acc_repo = AccuracyRepository(db)
-    acc_orm = acc_repo.get_for_ticker(ticker, horizon=h, limit=200)
-    acc_domain = [
-        AccuracyRecord(
-            id=a.id, prediction_id=a.prediction_id, ticker=a.ticker,
-            horizon_days=a.horizon_days, evaluated_at=a.evaluated_at,
-            actual_price=a.actual_price, predicted_direction=a.predicted_direction,
-            actual_direction=a.actual_direction, direction_correct=a.direction_correct,
-            predicted_mid=a.predicted_mid, price_error_pct=a.price_error_pct,
-        )
-        for a in acc_orm
-    ]
-
     trainer = XGBoostTrainer(Path(config.model_dir), horizon=h,
                              label_threshold=config.ml_label_threshold)
-    success = trainer.retrain_with_feedback(enriched, acc_domain)
+    success = trainer.train_and_save(enriched)
 
     # Also retrain RF
     try:
         from prediction.rf_trainer import RandomForestTrainer
         RandomForestTrainer(Path(config.model_dir), horizon=h,
-                            label_threshold=config.ml_label_threshold).retrain_with_feedback(
-            enriched, acc_domain
-        )
+                            label_threshold=config.ml_label_threshold).train_and_save(enriched)
     except Exception as exc:
         logger.debug("RF retrain skipped for %s h=%dd: %s", ticker, h, exc)
 
@@ -205,14 +195,26 @@ def train_all(
     from prediction.trainer import XGBoostTrainer
 
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
-    from storage.repository import TickerRepository
     active_tickers = TickerRepository(db).get_all_active()
-    market_data = fetch_all(active_tickers, config.historical_days, cache, config.max_fetch_workers)
+    market_data = fetch_all(active_tickers, config.history, cache, config.max_fetch_workers)
     results: list[RetrainResponse] = []
+
+    if config.pooled_groups:
+        from features import build_features_all
+        from prediction import PredictorSet
+        ready = PredictorSet(config).prepare(
+            build_features_all(market_data, max_workers=config.max_compute_workers), max_age_days=0)
+        results += [
+            RetrainResponse(ticker=f"ALL {group}", horizon=h, success=ok,
+                            message="Trained shared model" if ok else "Failed (insufficient data)")
+            for (group, h), ok in ready.items()
+        ]
+        active_tickers = {t: m for t, m in active_tickers.items()
+                          if config.method_for(m) != "pooled"}
 
     for ticker in active_tickers:
         if ticker not in market_data:
-            for h in (config.forecast_short, config.forecast_long):
+            for h in config.horizons:
                 results.append(RetrainResponse(ticker=ticker, horizon=h, success=False,
                                                message="No data"))
             continue
@@ -220,11 +222,11 @@ def train_all(
             enriched = build_features(market_data[ticker])
         except Exception as exc:
             logger.error("Feature engineering failed for %s during train_all: %s", ticker, exc)
-            for h in (config.forecast_short, config.forecast_long):
+            for h in config.horizons:
                 results.append(RetrainResponse(ticker=ticker, horizon=h, success=False,
                                                message="Feature engineering failed"))
             continue
-        for h in (config.forecast_short, config.forecast_long):
+        for h in config.horizons:
             trainer = XGBoostTrainer(Path(config.model_dir), horizon=h,
                                      label_threshold=config.ml_label_threshold)
             success = trainer.train_and_save(enriched)

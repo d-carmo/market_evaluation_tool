@@ -16,7 +16,7 @@ import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
 from ui.api_client import APIClient
-from ui.pages import overview, forecasts, accuracy
+from ui.pages import overview, forecasts, accuracy, strategies, top_picks
 
 st.set_page_config(
     page_title="Market Evaluation Tool",
@@ -50,7 +50,6 @@ with st.sidebar:
     page = st.radio(
         "Navigation",
         _PAGES,
-        index=_PAGES.index(st.session_state["current_page"]),
         label_visibility="collapsed",
         on_change=lambda: st.session_state.update(current_page=st.session_state["_nav_radio"]),
         key="_nav_radio",
@@ -68,7 +67,13 @@ with st.sidebar:
 
 # Page routing
 if page == "Overview":
-    overview.render(client)
+    tickers_tab, picks_tab, strategies_tab = st.tabs(["My tickers", "Top picks", "Strategies"])
+    with tickers_tab:
+        overview.render(client)
+    with picks_tab:
+        top_picks.render(client)
+    with strategies_tab:
+        strategies.render(client)
 elif page == "Forecasts":
     forecasts.render(client)
 elif page == "Accuracy":

@@ -331,11 +331,13 @@ def render(client: APIClient) -> None:
                 hdf = df[df["horizon_days"] == h]
                 n = len(hdf)
                 acc = hdf["direction_correct"].mean() * 100
+                always_up = (hdf["actual_direction"] == "UP").mean() * 100
                 err = hdf["price_error_pct"].abs().mean()
                 with cols[i]:
                     st.metric(
                         f"{h}d Direction Accuracy",
                         f"{acc:.1f}%",
+                        delta=f"{acc - always_up:+.1f} pts vs always-UP ({always_up:.1f}%)",
                         help=f"Based on {n} evaluated predictions in selected period",
                     )
                     st.metric(f"{h}d Mean Price Error", f"{err:.2f}%")

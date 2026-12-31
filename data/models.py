@@ -92,6 +92,12 @@ class PriceForecast:
     high: float
     direction: PriceDir
     confidence: float  # 0.0–1.0
+    # Clears the model's validated confidence level; None if it has none
+    high_confidence: bool | None = None
+    # What each blended model said on its own, e.g. {"xgb": "UP", "lstm": "FLAT"}
+    votes: dict[str, str] | None = None
+    # Tested chance (0.0–1.0) that the price ends higher; `confidence` is not one
+    chance_up: float | None = None
 
 
 @dataclass(frozen=True)
@@ -102,7 +108,14 @@ class PredictionResult:
     current_price: float
     short_forecast: PriceForecast
     long_forecast: PriceForecast
-    model: str  # "statistical" | "ml"
+    model: str  # "statistical" | "ml" | "pooled" | ...
+    extended_forecast: PriceForecast | None = None  # None if disabled or not trained yet
+
+    @property
+    def forecasts(self) -> list[PriceForecast]:
+        """All available forecasts, shortest horizon first."""
+        extra = [self.extended_forecast] if self.extended_forecast else []
+        return [self.short_forecast, self.long_forecast, *extra]
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,7 @@ class TickerReport:
     score: CompositeScore
     prediction: PredictionResult
     generated_at: datetime
+    bar_at: datetime | None = None  # last price bar used; scoring counts from here
 
 
 @dataclass(frozen=True)

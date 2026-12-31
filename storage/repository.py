@@ -1,14 +1,16 @@
 """Database repository — all SQLAlchemy operations isolated here."""
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from data.models import AccuracyRecord, StoredPrediction, TickerReport
 from storage.orm_models import (
-    AccuracyORM, PredictionRecord, SentimentSnapshotORM, TickerRecord, TickerWeightsORM,
+    AccuracyORM, PaperHoldingORM, PredictionRecord, SentimentSnapshotORM, SuggestionORM, TickerRecord,
+    TickerWeightsORM,
 )
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,8 @@ class PredictionRepository:
         """Persist a TickerReport and return the new record id."""
         sc = report.score
         pred = report.prediction
+        ext = pred.extended_forecast
+        votes = {fc.horizon_days: fc.votes for fc in pred.forecasts if fc.votes}
         rec = PredictionRecord(
             ticker=report.ticker,
             market_type=report.market_type,
@@ -40,10 +44,21 @@ class PredictionRepository:
             long_high=pred.long_forecast.high,
             long_direction=pred.long_forecast.direction,
             long_confidence=pred.long_forecast.confidence,
+            extended_horizon=ext.horizon_days if ext else None,
+            extended_low=ext.low if ext else None,
+            extended_mid=ext.mid if ext else None,
+            extended_high=ext.high if ext else None,
+            extended_direction=ext.direction if ext else None,
+            extended_confidence=ext.confidence if ext else None,
+            short_chance_up=pred.short_forecast.chance_up,
+            long_chance_up=pred.long_forecast.chance_up,
+            extended_chance_up=ext.chance_up if ext else None,
             composite_score=sc.score,
             action=sc.action,
             score_confidence=sc.confidence,
             signals_json=signals_json,
+            votes_json=json.dumps(votes) if votes else None,
+            bar_at=report.bar_at,
         )
         self._db.add(rec)
         self._db.commit()
@@ -86,11 +101,12 @@ class PredictionRepository:
         )
 
     def get_unevaluated_past_horizon(self) -> list[PredictionRecord]:
-        """Records whose short or long horizon has elapsed with no accuracy evaluation."""
+        """Records with a horizon that has elapsed with no accuracy evaluation."""
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         # Find predictions where long horizon has passed
         candidates = (
             self._db.query(PredictionRecord)
+            .options(selectinload(PredictionRecord.accuracy_records))
             .all()
         )
         result = []
@@ -98,7 +114,7 @@ class PredictionRepository:
             gen = rec.generated_at
             elapsed_days = (now - gen).days
             existing_horizons = {a.horizon_days for a in rec.accuracy_records}
-            for horizon in (rec.short_horizon, rec.long_horizon):
+            for horizon in filter(None, (rec.short_horizon, rec.long_horizon, rec.extended_horizon)):
                 if elapsed_days >= horizon and horizon not in existing_horizons:
                     result.append(rec)
                     break
@@ -137,6 +153,8 @@ class AccuracyRepository:
             "n_evaluated": n,
             "n_correct": correct,
             "direction_accuracy_pct": round(correct / n * 100, 1),
+            "always_up_accuracy_pct": round(
+                sum(1 for r in records if r.actual_direction == "UP") / n * 100, 1),
             "mean_price_error_pct": round(sum(errors) / n, 2),
         }
 
@@ -278,6 +296,97 @@ class TickerWeightsRepository:
 
     def get_all(self) -> list[TickerWeightsORM]:
         return self._db.query(TickerWeightsORM).order_by(TickerWeightsORM.ticker).all()
+
+
+def block_weights(rows: list[SuggestionORM]) -> list[float]:
+    """Share of the money for each stock of one trade block, by `risk_weights`."""
+    import pandas as pd
+    from prediction.ranking import risk_weights
+    moves = pd.Series([r.typical_move for r in rows], dtype=float)
+    return risk_weights(moves, pd.Series(0, index=moves.index)).tolist()
+
+
+class SuggestionRepository:
+    """Ranked suggestions and their outcomes."""
+
+    def __init__(self, db: Session) -> None:
+        self._db = db
+
+    def replace_for_bar(self, bar_at: datetime, rows: list[SuggestionORM]) -> None:
+        """Store a ranking, replacing an earlier one based on the same price date."""
+        self._db.query(SuggestionORM).filter(SuggestionORM.bar_at == bar_at).delete()
+        self._db.add_all(rows)
+        self._db.commit()
+
+    def latest(self, horizon: int) -> list[SuggestionORM]:
+        """The newest ranking for a horizon, best first."""
+        from sqlalchemy import func
+        q = self._db.query(SuggestionORM).filter(SuggestionORM.horizon_days == horizon)
+        newest = q.with_entities(func.max(SuggestionORM.bar_at)).scalar()
+        return q.filter(SuggestionORM.bar_at == newest).order_by(SuggestionORM.rank).all()
+
+    def unscored(self) -> list[SuggestionORM]:
+        return self._db.query(SuggestionORM).filter(SuggestionORM.actual_return.is_(None)).all()
+
+    def live_record(self, horizon: int) -> dict:
+        """Results of all scored picks for a horizon."""
+        rows = self._db.query(SuggestionORM).filter(
+            SuggestionORM.horizon_days == horizon, SuggestionORM.is_pick.is_(True),
+            SuggestionORM.actual_return.isnot(None)).all()
+        n = len(rows)
+        if not n:
+            return {"n": 0}
+        return {
+            "n": n,
+            "picks_return": sum(r.actual_return for r in rows) / n,
+            "average_return": sum(r.average_return for r in rows) / n,
+            "picks_up": sum(r.actual_return > 0 for r in rows) / n,
+        }
+
+    def live_blocks(self, horizon: int, block: str) -> dict:
+        """Results of a trade block, counting each finished day's block once."""
+        runs: dict[datetime, list[SuggestionORM]] = {}
+        for r in self._db.query(SuggestionORM).filter(SuggestionORM.horizon_days == horizon,
+                                                      SuggestionORM.blocks.isnot(None)):
+            if block in r.blocks.split(","):
+                runs.setdefault(r.bar_at, []).append(r)
+        done = [rows for rows in runs.values() if all(r.actual_return is not None for r in rows)]
+        if not done:
+            return {"n": 0}
+        results = [sum(w * r.actual_return for w, r in zip(block_weights(rows), rows)) for rows in done]
+        return {
+            "n": len(done),
+            "picks_return": sum(results) / len(done),
+            "average_return": sum(rows[0].average_return for rows in done) / len(done),
+            "picks_up": sum(r > 0 for r in results) / len(done),
+        }
+
+    def commit(self) -> None:
+        self._db.commit()
+
+
+class PaperRepository:
+    """What each strategy's paper portfolio held, and from when."""
+
+    def __init__(self, db: Session) -> None:
+        self._db = db
+
+    def add(self, strategy: str, formed_at: datetime, tickers: list[str]) -> None:
+        self._db.add_all(PaperHoldingORM(strategy=strategy, formed_at=formed_at, ticker=t)
+                         for t in tickers)
+        self._db.commit()
+
+    def last_formed(self, strategy: str):
+        """Date of the newest portfolio as a pandas Timestamp, or None."""
+        return max(self.all().get(strategy, {}), default=None)
+
+    def all(self) -> dict[str, dict]:
+        """strategy -> formation date -> tickers."""
+        import pandas as pd
+        out: dict[str, dict] = {}
+        for r in self._db.query(PaperHoldingORM).order_by(PaperHoldingORM.id):
+            out.setdefault(r.strategy, {}).setdefault(pd.Timestamp(r.formed_at), []).append(r.ticker)
+        return out
 
 
 class SentimentRepository:

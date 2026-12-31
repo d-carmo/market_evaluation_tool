@@ -19,6 +19,22 @@ from storage.orm_models import Base
 
 logger = logging.getLogger(__name__)
 
+# Nullable columns added to `predictions` after its first release
+_PREDICTION_COLUMNS = (
+    ("signals_json", "TEXT"),
+    ("votes_json", "TEXT"),
+    ("bar_at", "DATETIME"),
+    ("extended_horizon", "INTEGER"),
+    ("extended_low", "FLOAT"),
+    ("extended_mid", "FLOAT"),
+    ("extended_high", "FLOAT"),
+    ("extended_direction", "VARCHAR(10)"),
+    ("extended_confidence", "FLOAT"),
+    ("short_chance_up", "FLOAT"),
+    ("long_chance_up", "FLOAT"),
+    ("extended_chance_up", "FLOAT"),
+)
+
 _SessionLocal: sessionmaker | None = None
 _engine = None
 
@@ -71,10 +87,16 @@ def _migrate(engine, url: str) -> None:
 
             # predictions table
             pred_cols = _sqlite_cols("predictions")
-            if "signals_json" not in pred_cols:
-                conn.execute(_text("ALTER TABLE predictions ADD COLUMN signals_json TEXT"))
+            for col, typedef in _PREDICTION_COLUMNS:
+                if col not in pred_cols:
+                    conn.execute(_text(f"ALTER TABLE predictions ADD COLUMN {col} {typedef}"))
+                    conn.commit()
+                    logger.info("Migration: added predictions.%s", col)
+
+            if "blocks" not in _sqlite_cols("suggestions"):
+                conn.execute(_text("ALTER TABLE suggestions ADD COLUMN blocks VARCHAR(50)"))
                 conn.commit()
-                logger.info("Migration: added predictions.signals_json")
+                logger.info("Migration: added suggestions.blocks")
 
             # ticker_weights table
             wt_cols = _sqlite_cols("ticker_weights")
@@ -111,10 +133,16 @@ def _migrate(engine, url: str) -> None:
                 ))
                 return r.fetchone() is not None
 
-            if not _mysql_has("predictions", "signals_json"):
-                conn.execute(_text("ALTER TABLE predictions ADD COLUMN signals_json TEXT"))
+            for col, typedef in _PREDICTION_COLUMNS:
+                if not _mysql_has("predictions", col):
+                    conn.execute(_text(f"ALTER TABLE predictions ADD COLUMN {col} {typedef}"))
+                    conn.commit()
+                    logger.info("Migration: added predictions.%s", col)
+
+            if not _mysql_has("suggestions", "blocks"):
+                conn.execute(_text("ALTER TABLE suggestions ADD COLUMN blocks VARCHAR(50)"))
                 conn.commit()
-                logger.info("Migration: added predictions.signals_json")
+                logger.info("Migration: added suggestions.blocks")
 
             for col, typedef in [
                 ("sentiment",  "FLOAT NOT NULL DEFAULT 0.5"),

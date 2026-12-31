@@ -1,223 +1,92 @@
 """Tests for accuracy/weight_optimizer.py."""
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
-
 import pytest
 
 from accuracy.weight_optimizer import (
-    compute_adjusted_weights,
-    optimize_blend_weights,
-    _BLEND_LR,
-    _MIN_BLEND,
-    _MAX_BLEND,
-    _MIN_WEIGHT,
-    _MAX_WEIGHT,
+    DEFAULT_BLEND,
+    compute_blend_weights,
+    compute_signal_weights,
 )
-from config import SignalWeights
+
+DEFAULTS = {"rsi": 1.0, "macd": 1.5, "trend": 2.0, "volume": 0.8, "bb": 1.0, "stoch": 0.8,
+            "sentiment": 0.5}
 
 
-# ── compute_adjusted_weights ──────────────────────────────────────────────────
+# ── compute_signal_weights ────────────────────────────────────────────────────
 
-class TestComputeAdjustedWeights:
-
-    def _current(self):
-        return {"rsi": 1.0, "macd": 1.5, "trend": 2.0,
-                "volume": 0.8, "bb": 1.0, "stoch": 0.8, "sentiment": 0.5}
-
-    def _make_votes(self, n_correct, n_wrong, sig="rsi", direction="UP"):
-        """Build a list of (signal_votes, actual_direction) pairs."""
-        votes = []
-        opposite = "DOWN" if direction == "UP" else "UP"
-        sig_val  = 1 if direction == "UP" else -1
-        for _ in range(n_correct):
-            votes.append(({sig: sig_val}, direction))
-        for _ in range(n_wrong):
-            votes.append(({sig: sig_val}, opposite))
-        return votes
-
-    def test_returns_none_when_insufficient_samples(self):
-        current = self._current()
-        votes = self._make_votes(n_correct=3, n_wrong=2, sig="rsi")
-        result = compute_adjusted_weights(current, votes, min_samples=10)
-        assert result is None
-
-    def test_returns_none_when_no_votes(self):
-        current = self._current()
-        result = compute_adjusted_weights(current, [], min_samples=1)
-        assert result is None
-
-    def test_high_accuracy_increases_weight(self):
-        current = self._current()
-        # 10 correct, 0 wrong → accuracy_rate = 1.0, adj = 1.0, new_w > old_w
-        votes = self._make_votes(n_correct=10, n_wrong=0, sig="rsi")
-        updated = compute_adjusted_weights(current, votes, min_samples=10)
-        assert updated is not None
-        assert updated["rsi"] > current["rsi"]
-
-    def test_low_accuracy_decreases_weight(self):
-        current = self._current()
-        # 0 correct, 10 wrong → accuracy_rate = 0.0, adj = -1.0, new_w < old_w
-        votes = self._make_votes(n_correct=0, n_wrong=10, sig="rsi")
-        updated = compute_adjusted_weights(current, votes, min_samples=10)
-        assert updated is not None
-        assert updated["rsi"] < current["rsi"]
-
-    def test_fifty_pct_accuracy_no_change(self):
-        current = self._current()
-        # 5 correct, 5 wrong → accuracy_rate = 0.5, adj = 0.0, no change
-        votes = self._make_votes(n_correct=5, n_wrong=5, sig="rsi")
-        result = compute_adjusted_weights(current, votes, min_samples=10)
-        assert result is None  # unchanged
-
-    def test_weight_clamped_to_max(self):
-        # Start near max; any positive adjustment should clamp
-        current = self._current()
-        current["rsi"] = _MAX_WEIGHT - 0.01
-        votes = self._make_votes(n_correct=20, n_wrong=0, sig="rsi")
-        updated = compute_adjusted_weights(current, votes, min_samples=10)
-        assert updated is not None
-        assert updated["rsi"] <= _MAX_WEIGHT
-
-    def test_weight_clamped_to_min(self):
-        current = self._current()
-        current["rsi"] = _MIN_WEIGHT + 0.01
-        votes = self._make_votes(n_correct=0, n_wrong=20, sig="rsi")
-        updated = compute_adjusted_weights(current, votes, min_samples=10)
-        assert updated is not None
-        assert updated["rsi"] >= _MIN_WEIGHT
-
-    def test_flat_actual_outcomes_excluded(self):
-        current = self._current()
-        votes = [
-            ({"rsi": 1}, "FLAT"),   # should be excluded
-        ] * 20
-        result = compute_adjusted_weights(current, votes, min_samples=10)
-        assert result is None
-
-    def test_neutral_signal_votes_excluded(self):
-        current = self._current()
-        votes = [
-            ({"rsi": 0}, "UP"),   # neutral vote — excluded
-        ] * 20
-        result = compute_adjusted_weights(current, votes, min_samples=10)
-        assert result is None
-
-    def test_sentiment_signal_adjusted(self):
-        current = self._current()
-        votes = self._make_votes(n_correct=10, n_wrong=0, sig="sentiment")
-        updated = compute_adjusted_weights(current, votes, min_samples=10)
-        assert updated is not None
-        assert updated["sentiment"] > current["sentiment"]
-
-    def test_unknown_signal_names_ignored(self):
-        current = self._current()
-        votes = [
-            ({"unknown_signal": 1}, "UP"),
-        ] * 20
-        result = compute_adjusted_weights(current, votes, min_samples=10)
-        assert result is None
+def _signals(right, wrong, name="rsi"):
+    return [({name: 1}, "UP")] * right + [({name: 1}, "DOWN")] * wrong
 
 
-# ── optimize_blend_weights ────────────────────────────────────────────────────
+class TestComputeSignalWeights:
 
-class TestOptimizeBlendWeights:
+    def test_defaults_without_enough_votes(self):
+        assert compute_signal_weights(DEFAULTS, []) == DEFAULTS
+        assert compute_signal_weights(DEFAULTS, _signals(9, 0)) == DEFAULTS
 
-    def _make_db(self, xgb_blend=0.6, lstm_blend=0.4):
-        """Return a fake DB session whose TickerWeightsRepository.get returns a row."""
-        fake_row = MagicMock()
-        fake_row.xgb_blend  = xgb_blend
-        fake_row.lstm_blend = lstm_blend
+    def test_half_right_keeps_default(self):
+        assert compute_signal_weights(DEFAULTS, _signals(50, 50)) == DEFAULTS
 
-        fake_repo = MagicMock()
-        fake_repo.get.return_value = fake_row
-        return MagicMock(), fake_repo
+    def test_accuracy_moves_only_that_weight(self):
+        better = compute_signal_weights(DEFAULTS, _signals(60, 40, "ma_cross"))
+        worse = compute_signal_weights(DEFAULTS, _signals(40, 60, "ma_cross"))
+        assert better == {**DEFAULTS, "trend": pytest.approx(2.2)}
+        assert worse == {**DEFAULTS, "trend": pytest.approx(1.8)}
 
-    def test_no_op_when_xgb_accuracy_none(self):
-        db, repo = self._make_db()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, None, 0.8)
-        repo.upsert.assert_not_called()
+    def test_more_evidence_moves_weights_further(self):
+        few = compute_signal_weights(DEFAULTS, _signals(12, 8))["rsi"]
+        many = compute_signal_weights(DEFAULTS, _signals(240, 160))["rsi"]
+        assert 1.0 < few < many < 1.2
 
-    def test_no_op_when_lstm_accuracy_none(self):
-        db, repo = self._make_db()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, 0.8, None)
-        repo.upsert.assert_not_called()
+    def test_weights_stay_positive_and_below_double(self):
+        assert compute_signal_weights(DEFAULTS, _signals(0, 100_000))["rsi"] == 0.05
+        assert compute_signal_weights(DEFAULTS, _signals(100_000, 0))["rsi"] <= 2.0
 
-    def test_no_op_when_accuracies_equal(self):
-        db, repo = self._make_db()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, 0.7, 0.7)
-        repo.upsert.assert_not_called()
+    def test_neutral_flat_and_unknown_votes_are_skipped(self):
+        votes = [({"rsi": 0}, "UP"), ({"rsi": 1}, "FLAT"), ({"other": 1}, "UP")] * 50
+        assert compute_signal_weights(DEFAULTS, votes) == DEFAULTS
 
-    def test_no_op_when_difference_below_threshold(self):
-        db, repo = self._make_db()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            # |0.705 - 0.70| = 0.005 — strictly < 0.01, so no-op
-            optimize_blend_weights("AAPL", db, 0.705, 0.70)
-        repo.upsert.assert_not_called()
 
-    def test_xgb_better_increases_xgb_blend(self):
-        db, repo = self._make_db(xgb_blend=0.6, lstm_blend=0.4)
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, xgb_accuracy=0.9, lstm_accuracy=0.5)
+# ── compute_blend_weights ─────────────────────────────────────────────────────
 
-        repo.upsert.assert_called_once()
-        _, kwargs_or_args = repo.upsert.call_args
-        # upsert called with positional args: (ticker, weights_dict)
-        call_args = repo.upsert.call_args[0]
-        weights = call_args[1]
-        assert weights["xgb_blend"] > 0.6
+def _votes(n, xgb, lstm, rf):
+    """n forecasts of an UP move; each model is right in its first `xgb`/`lstm`/`rf` ones."""
+    return [tuple(None if k is None else "UP" if i < k else "DOWN" for k in (xgb, lstm, rf)) + ("UP",)
+            for i in range(n)]
 
-    def test_lstm_better_increases_lstm_blend(self):
-        db, repo = self._make_db(xgb_blend=0.6, lstm_blend=0.4)
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, xgb_accuracy=0.5, lstm_accuracy=0.9)
 
-        repo.upsert.assert_called_once()
-        call_args = repo.upsert.call_args[0]
-        weights = call_args[1]
-        assert weights["lstm_blend"] > 0.4
+class TestComputeBlendWeights:
 
-    def test_blends_sum_to_one(self):
-        db, repo = self._make_db(xgb_blend=0.6, lstm_blend=0.4)
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, xgb_accuracy=0.8, lstm_accuracy=0.5)
+    def test_none_when_too_few_votes(self):
+        assert compute_blend_weights(_votes(9, 9, 0, 0)) is None
 
-        call_args = repo.upsert.call_args[0]
-        weights = call_args[1]
-        assert abs(weights["xgb_blend"] + weights["lstm_blend"] - 1.0) < 1e-4
+    def test_none_with_a_single_model(self):
+        assert compute_blend_weights(_votes(50, 40, None, None)) is None
 
-    def test_blends_clamped_to_bounds(self):
-        # Even with extreme accuracy difference blends should stay in [0.1, 0.9]
-        db, repo = self._make_db(xgb_blend=0.6, lstm_blend=0.4)
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, xgb_accuracy=1.0, lstm_accuracy=0.0)
-        # No assert needed — just confirm no exception and upsert called
+    def test_none_when_every_model_is_always_wrong(self):
+        assert compute_blend_weights(_votes(50, 0, 0, 0)) is None
 
-    def test_no_op_when_total_accuracy_zero(self):
-        db, repo = self._make_db()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=repo):
-            optimize_blend_weights("AAPL", db, 0.0, 0.0)
-        repo.upsert.assert_not_called()
+    def test_equal_accuracy_keeps_defaults(self):
+        assert compute_blend_weights(_votes(200, 90, 90, 90)) == pytest.approx(DEFAULT_BLEND)
 
-    def test_uses_defaults_when_no_db_row(self):
-        fake_repo = MagicMock()
-        fake_repo.get.return_value = None
-        db = MagicMock()
-        with patch("storage.repository.TickerWeightsRepository",
-                   return_value=fake_repo):
-            # Should not raise; uses default 0.6/0.4
-            optimize_blend_weights("AAPL", db, xgb_accuracy=0.8, lstm_accuracy=0.5)
-        # upsert called because |0.8 - 0.5| > 0.01
-        fake_repo.upsert.assert_called_once()
+    def test_better_model_gains_and_weights_sum_to_one(self):
+        xgb, lstm, rf = compute_blend_weights(_votes(100, 40, 60, 40))
+        assert lstm > 0.25 and xgb < 0.50 and rf < 0.25
+        assert xgb + lstm + rf == pytest.approx(1.0, abs=1e-3)
+
+    def test_more_evidence_moves_weights_further(self):
+        few = compute_blend_weights(_votes(20, 8, 12, 8))
+        many = compute_blend_weights(_votes(200, 80, 120, 80))
+        assert many[1] > few[1] > 0.25
+
+    def test_missing_model_keeps_its_default_share(self):
+        xgb, lstm, rf = compute_blend_weights(_votes(100, 40, 60, None))
+        assert rf == 0.25 and lstm > 0.25
+        assert xgb + lstm == pytest.approx(0.75, abs=1e-3)
+
+    def test_models_are_compared_on_the_same_forecasts(self):
+        # The LSTM's extra easy wins, where the others have no vote, must not count.
+        alone = [(None, "UP", None, "UP")] * 100
+        shared = _votes(50, 20, 20, 20)
+        assert compute_blend_weights(shared + alone) == compute_blend_weights(shared)

@@ -77,6 +77,9 @@ python main.py
 ```bash
 # Simulate historical predictions + accuracy (recommended before first use)
 python training.py --save-to-db
+
+# The same for one ticker (done automatically when a ticker is added)
+python training.py --only MRNA --save-to-db
 ```
 
 ---
@@ -88,7 +91,10 @@ committing.
 
 ### Tickers
 
-Tickers are managed via the Streamlit UI or directly in the database.
+Tickers are managed via the Streamlit UI or directly in the database. Adding one starts a
+background setup: price download, model training, a first forecast and a test on past prices
+(about five minutes for a stock). Overview shows the progress. Interrupted setups resume when
+the API starts.
 `ticker.cfg` is used to seed the database on first run.
 
 ### Data
@@ -96,6 +102,9 @@ Tickers are managed via the Streamlit UI or directly in the database.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HISTORICAL_DAYS` | `365` | Calendar days of OHLCV history to fetch |
+| `SUGGESTION_HISTORY_DAYS` | `4000` | Price bars used to train the stock ranking |
+| `SUGGESTION_RETRAIN_DAYS` | `30` | Retrain and retest the stock ranking when older than this |
+| `HISTORICAL_DAYS_CRYPTO` | `4000` | History for crypto, long enough for several Bitcoin halving cycles |
 | `CACHE_TTL_HOURS` | `3` | How long fetched data is reused before re-fetching |
 
 ### Signal Weights
@@ -131,7 +140,10 @@ create a "script" type application.
 |----------|---------|-------------|
 | `FORECAST_SHORT` | `3` | Short-horizon forecast in calendar days |
 | `FORECAST_LONG` | `7` | Long-horizon forecast in calendar days |
-| `PREDICTOR_METHOD` | `ensemble` | `statistical` \| `ml` \| `lstm` \| `ensemble` |
+| `FORECAST_EXTENDED` | `30` | Third forecast horizon in calendar days; `0` turns it off |
+| `PREDICTOR_METHOD` | `ensemble` | `pooled` (recommended) \| `statistical` \| `ml` \| `lstm` \| `rf` \| `ensemble` \| `rf_ensemble` |
+| `PREDICTOR_METHOD_CRYPTO` | *(empty)* | Method for crypto only; empty = same as `PREDICTOR_METHOD` |
+| `POOLED_RETRAIN_DAYS` | `7` | Retrain the shared `pooled` model when it is older than this |
 | `ML_LABEL_THRESHOLD` | `0.005` | Min move (0.5%) to classify as UP/DOWN; below = FLAT |
 | `RETRAIN_MIN_RECORDS` | `30` | New accuracy records needed before auto-retraining |
 | `ACCURACY_CHECK_INTERVAL_HOURS` | `1` | Background accuracy evaluation frequency |
@@ -144,6 +156,7 @@ create a "script" type application.
 | `LSTM_HIDDEN_UNITS` | `128` | LSTM hidden layer size |
 | `LSTM_EPOCHS` | `50` | Training epochs per (ticker, horizon) pair |
 | `LSTM_BATCH_SIZE` | `32` | Mini-batch size |
+| `LSTM_DEVICE` | *(empty)* | `cpu`, `cuda` or `xpu`; empty = CUDA if present, else CPU |
 
 ### Storage
 
@@ -185,10 +198,41 @@ create a "script" type application.
 
 ### Overview Page
 
-Displays the most recent prediction for every configured ticker. The **Action** column
-shows BUY / HOLD / SELL colour-coded green / amber / red. The **3d Acc %** and **7d Acc %**
+Displays the most recent prediction for every configured ticker. The **7-day ranking**
+column marks stocks among the 20 best of the S&P 500 ranking. **Indicator signal** (BUY / HOLD /
+SELL) is background only: past signals did no better than the ticker's average. The **3d / 7d / 30d Acc %**
 columns show historical direction accuracy for that ticker once enough evaluations
 have accumulated.
+
+The page has three tabs. **My tickers** is the table above. **Top picks** ranks your stocks
+against the S&P 500 (`universe.csv`) for each horizon and shows:
+
+- a **suggested trade block**: which companies to buy together, when to buy and sell, and the
+  average outcome, likely range and chance of a profit measured in testing. Choose the period,
+  a focused or a sector-spread set, and the amount. Nothing is suggested unless a block passed.
+- the 20 best-ranked members, with normal price swing, 6-month trend and earnings information
+- what such picks earned in a walk-forward test, compared with the average stock
+- recent headlines about the picks, from `news.db` (background only, not used for ranking)
+- where your own stocks rank, live results of past picks, and the crypto outlook
+
+**Strategies** compares ways of investing against simply owning an S&P 500 fund:
+
+- **Guide** — a best guess for each strategy today: what to do, how much, when to sell and how
+  sure it is, plus a starting mix for a cautious, balanced or bold investor
+- **Summary** — market light, how each strategy tested, and how it works
+- **Compare** — growth, losses and lead over the index, plus real funds of the same type
+- **What to hold** — each strategy's current list
+- **Valuation** — whether a company looks under- or overvalued against its sector and its own past
+- **Crypto** — Bitcoin and Ethereum, held or trend-followed, a small Bitcoin part next to an
+  index fund, and the state of each of your coins
+- **Build a mix** — split an amount over the strategies and see how it would have done
+- **Paper results** — every strategy followed with pretend money from its first update
+
+Company accounts come from SEC filings and refresh weekly (the first download takes about
+5 minutes). To run it by hand: `python strategies.py`, after `python suggestions.py`.
+
+Both tabs update daily while the API runs, with **Update now**, or with `python suggestions.py`.
+Rankings are for research, not financial advice.
 
 Use **Manage Tickers** to add or remove symbols. Use **Analyze All** to refresh every
 ticker at once.
@@ -207,8 +251,8 @@ Deep-dive into a single ticker:
 - **Run Evaluation** — compares past-horizon predictions to actual closing prices.
   Also runs automatically every hour.
 - Summary cards show **direction accuracy** and **mean price error %** per horizon.
-- **Retrain** / **Train All** — triggers XGBoost + LSTM retraining with accuracy feedback,
-  then adjusts per-ticker signal weights and ensemble blend weights.
+- **Retrain** / **Train All** — retrains the models on the latest data. Signal weights and
+  ensemble blend weights are adjusted separately, whenever predictions are scored.
 
 ### Models
 
@@ -223,6 +267,44 @@ Model files are stored in `.models/`:
 
 XGBoost models are trained at startup for any ticker without a model file.
 LSTM models are trained when the accuracy evaluator triggers retraining.
+
+### Shared model (`PREDICTOR_METHOD=pooled`)
+
+One XGBoost model per horizon for stocks and commodities, and a separate one for crypto
+that adds Bitcoin features. Each is trained on all its tickers together. It trains at startup and again every `POOLED_RETRAIN_DAYS`; `POST /ml/train`
+forces it. Confidence is calibrated on held-out data, and BUY / SELL only appears when
+a forecast is in the model's most confident 20% *and* that group clearly beat always
+guessing UP on the holdout. Everything else is HOLD.
+
+Check it on your own history, without changing any settings:
+
+```bash
+python training.py --method pooled --test-days 900
+```
+
+See [ACCURACY_PLAN.md](ACCURACY_PLAN.md) for the reasoning and measured results.
+
+### Collecting news headlines
+
+```bash
+python scripts/collect_news.py                  # the last 7 days
+python scripts/collect_news.py --from 2017-01   # backfill to today
+```
+
+Headlines go to `news.db` and appear on the Top picks tab. They did not improve the
+ranking in testing, so no model uses them. The script obeys each site's
+robots.txt and skips what is not allowed. Check each site's terms of use first.
+
+Insiders' trades (for testing only) need a contact address, which the SEC asks of automated tools:
+add `SEC_CONTACT=<your email>` to `.env`, then run `python scripts/collect_insiders.py`. The same
+setting lets the app refresh company accounts for the valuations.
+
+The API also saves analysts' profit forecasts and rating changes for the S&P 500 to `analysts.db`
+once a day, for later testing; no model uses them yet. To save them by hand:
+
+```bash
+python -m data.analysts
+```
 
 ### API Authentication
 
@@ -245,6 +327,10 @@ Full interactive docs at `http://localhost:8000/docs`.
 | `POST` | `/analyze/` | Run full pipeline for a ticker; persist and return result |
 | `GET`  | `/analyze/{ticker}/latest` | Most recent stored prediction |
 | `GET`  | `/analyze/{ticker}/chart` | OHLCV + indicators for charting |
+| `GET`  | `/suggestions/` | Ranked stocks per horizon with tested and live results |
+| `GET`  | `/strategies/` | Strategy tests, holdings, valuations, market light, paper portfolios |
+| `GET`  | `/suggestions/blocks` | Trade blocks with expected outcomes |
+| `POST` | `/suggestions/refresh` | Update the ranking in the background |
 | `GET`  | `/predictions/` | One latest prediction per ticker |
 | `GET`  | `/predictions/{ticker}/history` | Prediction history (default 50, max 500) |
 | `GET`  | `/accuracy/{ticker}/summary` | Direction accuracy + mean price error |
@@ -254,6 +340,8 @@ Full interactive docs at `http://localhost:8000/docs`.
 | `POST` | `/accuracy/evaluate` | Manually trigger accuracy evaluation |
 | `POST` | `/ml/retrain/{ticker}` | Retrain XGBoost + LSTM for one ticker |
 | `POST` | `/ml/train` | Train all tickers |
+| `POST` | `/tickers/` | Add a ticker and start its background setup |
+| `GET`  | `/tickers/setup` | Progress of those setups since the API started |
 | `GET`  | `/health` | Health check (no auth required) |
 
 All endpoints except `/health` require `X-API-Key` when `API_TOKEN` is configured.

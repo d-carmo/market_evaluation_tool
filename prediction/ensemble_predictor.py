@@ -22,7 +22,7 @@ import numpy as np
 
 from data.exceptions import PredictionError
 from data.models import CompositeScore, EnrichedData, PriceForecast, PredictionResult
-from prediction.base import AbstractPredictor
+from prediction.base import AbstractPredictor, round_price
 from prediction.trainer import XGBoostTrainer, _LABEL_NAMES
 from prediction.lstm_trainer import LSTMTrainer
 
@@ -131,14 +131,19 @@ class EnsemblePredictor(AbstractPredictor):
 
             forecasts.append(PriceForecast(
                 horizon_days=h,
-                low=round(low,  4),
-                mid=round(mid,  4),
-                high=round(high, 4),
+                low=round_price(low),
+                mid=round_price(mid),
+                high=round_price(high),
                 direction=direction,      # type: ignore[arg-type]
                 confidence=confidence,
+                votes={
+                    name: _DIRECTION_MAP[int(proba.argmax())]
+                    for name, proba in (("xgb", xgb_proba), ("lstm", lstm_proba), ("rf", rf_proba))
+                    if proba is not None
+                },
             ))
 
-        if len(forecasts) == len(horizons):
+        if len(forecasts) >= min(2, len(horizons)):
             n_models = sum([used_xgb, used_lstm, used_rf])
             if n_models >= 2:
                 model_label = "rf_ensemble" if self._include_rf else "ensemble"
@@ -150,9 +155,10 @@ class EnsemblePredictor(AbstractPredictor):
                 model_label = "rf"
             return PredictionResult(
                 ticker=data.ticker,
-                current_price=round(float(data.df["close"].dropna().iloc[-1]), 4),
+                current_price=round_price(float(data.df["close"].dropna().iloc[-1])),
                 short_forecast=forecasts[0],
                 long_forecast=forecasts[1] if len(forecasts) > 1 else forecasts[0],
+                extended_forecast=forecasts[2] if len(forecasts) > 2 else None,
                 model=model_label,
             )
 
@@ -188,7 +194,7 @@ class EnsemblePredictor(AbstractPredictor):
             feats = trainer.extract_features(data)
             if feats is None:
                 return None
-            return model.predict_proba(feats)[0].astype(np.float32)
+            return trainer.calibrated_proba(model, feats).astype(np.float32)
         except Exception as exc:
             logger.debug("XGB proba failed for %s h=%d: %s", data.ticker, horizon, exc)
             return None
@@ -212,7 +218,7 @@ class EnsemblePredictor(AbstractPredictor):
             feats = trainer.extract_features(data)
             if feats is None:
                 return None
-            return model.predict_proba(feats)[0].astype(np.float32)
+            return trainer.calibrated_proba(model, feats).astype(np.float32)
         except Exception as exc:
             logger.debug("RF proba failed for %s h=%d: %s", data.ticker, horizon, exc)
             return None

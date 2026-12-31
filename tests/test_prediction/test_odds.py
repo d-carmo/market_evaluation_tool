@@ -1,0 +1,40 @@
+"""The chance of a higher price shown with every forecast."""
+import numpy as np
+import pandas as pd
+import pytest
+
+from prediction.odds import _MARKET, chance_up
+from ui.formatting import call_text
+
+
+def _prices(values, freq="D"):
+    return pd.Series(values, index=pd.date_range("2015-01-01", periods=len(values), freq=freq), dtype=float)
+
+
+def test_without_history_it_is_the_markets_share():
+    assert chance_up(_prices([]), "stock", 7) == _MARKET["stock"][7]
+    assert chance_up(_prices([1.0, 2.0]), "crypto", 30) == _MARKET["crypto"][30]
+
+
+def test_own_record_moves_it_only_part_of_the_way():
+    rising, falling = _prices(np.arange(1, 1001)), _prices(np.arange(1000, 0, -1))
+    usual = _MARKET["stock"][7]
+    assert usual < chance_up(rising, "stock", 7) < 0.7
+    assert 0.35 < chance_up(falling, "stock", 7) < usual
+
+
+def test_unchanged_prices_do_not_count():
+    assert chance_up(_prices([1.0] * 500), "crypto", 3) == _MARKET["crypto"][3]
+
+
+def test_days_are_calendar_days():
+    weekdays = _prices([1, 1, 1, 1, 1, 2, 2, 2], freq="B")
+    rose = sum(weekdays.iloc[weekdays.index.searchsorted(d + pd.Timedelta(days=3))] > weekdays[d]
+               for d in weekdays.index if d + pd.Timedelta(days=3) <= weekdays.index[-1])
+    assert rose > 0
+    assert chance_up(weekdays, "stock", 3) == pytest.approx((rose + 0.535 * 3000) / (rose + 3000))
+
+
+@pytest.mark.parametrize("chance, text", [(0.55, "Up 55%"), (0.44, "Down 56%"), (0.502, "Even 50%"), (None, "—")])
+def test_call_text(chance, text):
+    assert call_text(chance) == text

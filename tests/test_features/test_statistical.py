@@ -44,3 +44,15 @@ def test_autocorr_range(sample_df):
     for col in ("autocorr_lag1", "autocorr_lag5"):
         valid = out[col].dropna()
         assert ((valid >= -1.0) & (valid <= 1.0)).all()
+
+
+def test_autocorrelation_matches_the_direct_definition():
+    import numpy as np
+    import pandas as pd
+    from features.statistical import add_autocorrelation
+    returns = pd.Series(np.random.default_rng(0).normal(0, 0.02, 200))
+    returns.iloc[0] = np.nan
+    result = add_autocorrelation(pd.DataFrame({"log_returns": returns}), lags=[1, 5])
+    for lag in (1, 5):
+        direct = returns.rolling(30).apply(lambda x: x.autocorr(lag=lag), raw=False)
+        pd.testing.assert_series_equal(result[f"autocorr_lag{lag}"], direct, check_names=False)

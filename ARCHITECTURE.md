@@ -142,12 +142,20 @@ market_evaluation_tool/
 │   ├── lstm_trainer.py         # PyTorch LSTM trainer (Phase 3)
 │   ├── lstm_predictor.py       # LSTMPredictor (Phase 3)
 │   ├── ensemble_predictor.py   # EnsemblePredictor — blends XGB + LSTM (Phase 4)
+│   ├── labels.py               # Calendar-day forward returns, shared by training and scoring
+│   ├── validation.py           # Purged holdout + probability calibration
+│   ├── pooled_features.py      # Market-relative features for the shared model
+│   ├── pooled.py               # PooledTrainer — one model per horizon for all tickers
+│   ├── strategies.py           # Momentum, quality/value, trend, valuation, market light
+│   ├── crypto_strategies.py    # Bitcoin and Ethereum: hold or follow the trend
+│   ├── ranking.py              # Ranks stocks against each other; walk-forward track record
+│   ├── pooled_predictor.py     # PooledPredictor + confidence gate on BUY/SELL
 │   ├── trainer.py              # XGBoostTrainer; TRAINING_FEATURES list (19 cols)
 │   └── __init__.py             # get_predictor(method) factory
 │
 ├── accuracy/
 │   ├── evaluator.py            # check_and_evaluate(); triggers XGB + LSTM retrain
-│   ├── weight_optimizer.py     # compute_adjusted_weights(), optimize_blend_weights()
+│   ├── weight_optimizer.py     # compute_signal_weights(), compute_blend_weights()
 │   └── __init__.py
 │
 ├── storage/
@@ -181,7 +189,8 @@ market_evaluation_tool/
 │   └── components/
 │       ├── candlestick.py
 │       ├── forecast_chart.py
-│       └── signal_table.py
+│       ├── signal_table.py
+│       └── trade_block.py         # Suggested block: companies, dates, expected outcome
 │
 └── tests/
     ├── test_data/
@@ -215,8 +224,8 @@ OHLCV fetch ──► DataCache ──► build_features() ──► augment_wit
 
                                       ◄── accuracy evaluation (hourly) ──►
                                           _maybe_retrain (XGB + LSTM)
-                                          optimize_weights (signal weights)
-                                          optimize_blend_weights (XGB/LSTM blend)
+                                          update_signal_weights (signal weights)
+                                          update_blend_weights (XGB/LSTM/RF blend)
 ```
 
 ---
@@ -224,10 +233,13 @@ OHLCV fetch ──► DataCache ──► build_features() ──► augment_wit
 ## Signal Weights — Adaptation Loop
 
 Each of the 7 signals has a per-ticker weight stored in `ticker_weights`.
-After each accuracy evaluation batch the optimizer adjusts weights proportionally to
-each signal's historical direction accuracy (learning rate 0.25, clamped 0.05–5.0).
-The XGBoost / LSTM ensemble blend weights are adjusted similarly (learning rate 0.10,
-clamped 0.1–0.9), favouring whichever model has been more accurate recently.
+After each accuracy evaluation batch the weights are recomputed from up to 500 recent scored
+forecasts: the configured default, raised or lowered by how often the signal was right, and
+close to the default when there are few results. The same results never count twice.
+The ensemble blend weights (XGBoost / LSTM / random forest) are recomputed from up to 200
+recent scored forecasts: the defaults 0.50 / 0.25 / 0.25 scaled by each model's accuracy and
+pulled back towards the defaults when there are few results. Each forecast stores what every
+model said (`predictions.votes_json`), which scoring copies to `accuracy_records`.
 
 ---
 
@@ -266,7 +278,7 @@ clamped 0.1–0.9), favouring whichever model has been more accurate recently.
 - **ensemble_predictor.py** — Reads `xgb_blend` / `lstm_blend` from DB; falls back through
   XGB-only → LSTM-only → statistical as models become unavailable.
 - **trainer.py** — `TRAINING_FEATURES` (19 columns: 15 technical + 4 sentiment).
-  `retrain_with_feedback()` up-weights historically wrong rows.
+  Retraining uses all rows equally; past mistakes get no extra weight.
 - **`__init__.py`** — `get_predictor(method, model_dir, db)` factory; supports
   `"statistical"`, `"ml"`, `"lstm"`, `"ensemble"`.
 
@@ -274,8 +286,10 @@ clamped 0.1–0.9), favouring whichever model has been more accurate recently.
 - **evaluator.py** — `check_and_evaluate()`: fetches actual prices for past-horizon predictions,
   stores `AccuracyORM`, triggers XGB + LSTM retrain, updates weights.
 - **weight_optimizer.py** — Pure functions for weight adaptation:
-  - `compute_adjusted_weights()` — signal accuracy → weight delta (LR 0.25, bounds 0.05–5.0)
-  - `optimize_blend_weights()` — XGB vs LSTM accuracy → blend delta (LR 0.10, bounds 0.1–0.9)
+  - `compute_signal_weights()` — signal accuracy → signal weights
+  - `update_signal_weights()` — applies it to a ticker's latest scored forecasts
+  - `compute_blend_weights()` — per-model accuracy on shared forecasts → blend weights
+  - `update_blend_weights()` — applies it to a ticker's latest scored forecasts
 
 ### `storage/`
 - **orm_models.py** — Five tables: `predictions`, `accuracy_records`, `tickers`,

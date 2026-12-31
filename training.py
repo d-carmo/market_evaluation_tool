@@ -31,7 +31,7 @@ import logging
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -59,6 +59,7 @@ from data.cache import DataCache
 from data.models import AccuracyRecord, EnrichedData
 from features import build_features
 from prediction import get_predictor
+from prediction.labels import bar_dates
 from prediction.trainer import XGBoostTrainer
 from storage.repository import TickerRepository, _detect_market_type
 from storage.session import get_session, init_db
@@ -120,6 +121,7 @@ class _EvalRecord:
     xgb_dir: str | None = None
     lstm_dir: str | None = None
     rf_dir:  str | None = None
+    high_confidence: bool | None = None
 
 
 @dataclass
@@ -148,15 +150,8 @@ def _direction(actual: float, entry: float, threshold: float) -> str:
 
 def _price_at_or_after(df: pd.DataFrame, target: datetime) -> float | None:
     """Return the close price of the first bar on or after *target*."""
-    ts = pd.Timestamp(target)
-    if ts.tzinfo is None:
-        ts = ts.tz_localize("UTC")
-    else:
-        ts = ts.tz_convert("UTC")
-    future = df.index[df.index >= ts]
-    if len(future) == 0:
-        return None
-    return float(df.loc[future[0], "close"])
+    position = bar_dates(df.index).searchsorted(pd.Timestamp(target).normalize())
+    return float(df["close"].iloc[position]) if position < len(df) else None
 
 
 def _make_enriched_slice(full: EnrichedData, end_exclusive: int) -> EnrichedData:
@@ -199,7 +194,7 @@ def _get_per_model_dirs(
             if xmodel is not None:
                 feats = xtrainer.extract_features(sliced)
                 if feats is not None:
-                    proba = xmodel.predict_proba(feats)[0]
+                    proba = xtrainer.calibrated_proba(xmodel, feats)
                     xgb_dir = _DIRECTION_MAP_SIM[int(_np.argmax(proba))]
         except Exception:
             pass
@@ -218,7 +213,7 @@ def _get_per_model_dirs(
             if rmodel is not None:
                 feats = rtrainer.extract_features(sliced)
                 if feats is not None:
-                    proba = rmodel.predict_proba(feats)[0]
+                    proba = rtrainer.calibrated_proba(rmodel, feats)
                     rf_dir = _DIRECTION_MAP_SIM[int(_np.argmax(proba))]
         except Exception:
             pass
@@ -300,13 +295,10 @@ def simulate_ticker(
     # Per-ticker signal weight adaptation (starts from global config defaults)
     from config import SignalWeights as _SW
     current_weights: _SW = config.signal_weights
-    # Track (signal_votes, actual_direction) per horizon for weight optimizer
-    sig_votes: dict[int, list[tuple[dict, str]]] = {h: [] for h in horizons}
-    # Track (xgb_dir, lstm_dir, rf_dir, actual_dir) per horizon for blend weight adaptation
-    blend_votes: dict[int, list[tuple[str | None, str | None, str | None, str]]] = {h: [] for h in horizons}
-    current_xgb_blend: float = 0.50
-    current_lstm_blend: float = 0.25
-    current_rf_blend: float = 0.25
+    # (signal_votes, actual_direction) of every scored forecast, oldest first
+    sig_votes: list[tuple[dict, str]] = []
+    # (xgb_dir, lstm_dir, rf_dir, actual_dir) of every scored forecast, oldest first
+    blend_votes: list[tuple[str | None, str | None, str | None, str]] = []
 
     sim_steps = list(range(args.warmup, n, args.step))
     progress.update(task_id, total=len(sim_steps), completed=0)
@@ -360,9 +352,9 @@ def simulate_ticker(
                 lstm_dir=pred.lstm_dir,
                 rf_dir=pred.rf_dir,
             ))
-            sig_votes[pred.horizon_days].append((pred.signals, actual_dir))
+            sig_votes.append((pred.signals, actual_dir))
             if pred.xgb_dir is not None or pred.lstm_dir is not None or pred.rf_dir is not None:
-                blend_votes[pred.horizon_days].append(
+                blend_votes.append(
                     (pred.xgb_dir, pred.lstm_dir, pred.rf_dir, actual_dir)
                 )
 
@@ -389,7 +381,7 @@ def simulate_ticker(
 
             batch_acc = sum(1 for r in batch if r.direction_correct) / len(batch)
             trainer = XGBoostTrainer(model_dir, h, config.ml_label_threshold)
-            ok = trainer.retrain_with_feedback(sliced, batch)
+            ok = trainer.train_and_save(sliced)
 
             if ok:
                 retrain_cycle[h] += 1
@@ -399,7 +391,7 @@ def simulate_ticker(
                 # RF retrain alongside XGB
                 try:
                     _RFTrainer(model_dir, h,
-                               config.ml_label_threshold).retrain_with_feedback(sliced, batch)
+                               config.ml_label_threshold).train_and_save(sliced)
                 except Exception:
                     pass
                 retrain_events.append(_RetrainEvent(
@@ -412,44 +404,16 @@ def simulate_ticker(
                 ))
             else:
                 console.print(
-                    f"  [dim]{ticker} h={h}d: retrain rejected "
-                    f"(batch acc {batch_acc*100:.0f}% too low)[/dim]"
+                    f"  [dim]{ticker} h={h}d: retrain failed (not enough data)[/dim]"
                 )
 
-            # Adapt signal weights based on signal vote accuracy for this batch
-            from accuracy.weight_optimizer import (
-                compute_adjusted_weights,
-                compute_adjusted_blend_weights,
-                compute_adjusted_3way_blend_weights,
-            )
-            current_dict = {
-                "rsi": current_weights.rsi, "macd": current_weights.macd,
-                "trend": current_weights.trend, "volume": current_weights.volume,
-                "bb": current_weights.bb, "stoch": current_weights.stoch,
-                "sentiment": current_weights.sentiment,
-            }
-            updated = compute_adjusted_weights(current_dict, sig_votes[h])
-            if updated is not None:
-                current_weights = _SW(**updated)
-                logger.debug("%s h=%dd: signal weights updated after retrain cycle %d",
-                             ticker, h, retrain_cycle[h])
-
-            # Adapt 3-way blend weights (XGB / LSTM / RF)
-            blend_result_3 = compute_adjusted_3way_blend_weights(
-                current_xgb_blend, current_lstm_blend, current_rf_blend, blend_votes[h]
-            )
-            if blend_result_3 is not None:
-                current_xgb_blend, current_lstm_blend, current_rf_blend = blend_result_3
-                logger.debug(
-                    "%s h=%dd: blend weights → xgb=%.3f lstm=%.3f rf=%.3f (retrain cycle %d)",
-                    ticker, h, current_xgb_blend, current_lstm_blend, current_rf_blend,
-                    retrain_cycle[h],
-                )
+            # Recompute signal weights from everything scored so far
+            from accuracy.weight_optimizer import compute_signal_weights
+            current_weights = _SW(**compute_signal_weights(
+                asdict(config.signal_weights), sig_votes[-500:]))
 
             # Reset regardless — avoid infinite retry on bad batches
             acc_since_retrain[h] = []
-            sig_votes[h] = []
-            blend_votes[h] = []
 
         # ── 3. Predict at current bar ──────────────────────────────────
         try:
@@ -457,10 +421,13 @@ def simulate_ticker(
             prediction = predictor.predict(sliced, score, horizons)
             entry = float(df.iloc[bar]["close"])
             signals_snapshot = {s.name: s.value for s in score.signals}
-            per_model = _get_per_model_dirs(sliced, horizons, model_dir)
+            if all(fc.votes for fc in prediction.forecasts):
+                per_model = {fc.horizon_days: tuple(fc.votes.get(m) for m in ("xgb", "lstm", "rf"))
+                             for fc in prediction.forecasts}
+            else:
+                per_model = _get_per_model_dirs(sliced, horizons, model_dir)
 
-            for i, h in enumerate(horizons):
-                fc = prediction.short_forecast if i == 0 else prediction.long_forecast
+            for h, fc in zip(horizons, prediction.forecasts):
                 xgb_d, lstm_d, rf_d = per_model.get(h, (None, None, None))
                 pending.append(_Pending(
                     generated_date=current_date,
@@ -500,7 +467,113 @@ def simulate_ticker(
             ),
         )
 
-    return eval_records, retrain_events, current_weights, (current_xgb_blend, current_lstm_blend, current_rf_blend)
+    from accuracy.weight_optimizer import DEFAULT_BLEND, compute_blend_weights
+    blends = compute_blend_weights(blend_votes[-200:]) or DEFAULT_BLEND
+    return eval_records, retrain_events, current_weights, blends
+
+
+# ── Shared-model walk-forward simulation ──────────────────────────────────
+
+def simulate_pooled(
+    enriched: dict[str, EnrichedData],
+    config,
+    horizons: list[int],
+    args: argparse.Namespace,
+    group: str,
+) -> list[_EvalRecord]:
+    """Walk forward with one asset group's shared model, refit every --refit-days.
+
+    Each refit only sees outcomes that were already known on its cut-off date.
+    """
+    from data.exceptions import AnalysisError, MLError
+    from prediction.pooled import PooledTrainer, add_forward_returns
+    from prediction.pooled_features import GROUP_FEATURES, build_panel
+    from prediction.pooled_predictor import apply_confidence_gate, pooled_result
+    from prediction.validation import purge_gap
+
+    panel = build_panel(enriched)   # all tickers feed the market features
+    panel = panel[panel["is_crypto"] == float(group == "crypto")]
+    if panel.empty:
+        return []
+    dates = sorted(panel["date"].unique())
+    if len(dates) <= args.warmup:
+        return []
+    start, end = pd.Timestamp(dates[args.warmup]), pd.Timestamp(dates[-1])
+    if args.test_days:
+        start = max(start, end - pd.Timedelta(days=args.test_days))
+    returns = {h: add_forward_returns(panel, h) for h in horizons}
+    bar_no = panel.groupby("ticker").cumcount()
+    bars = {t: d.df[d.df["close"] > 0] for t, d in enriched.items()}
+    positions = {t: pd.Series(range(len(df)), index=bar_dates(df.index)) for t, df in bars.items()}
+
+    records: list[_EvalRecord] = []
+    too_short = 0
+    cuts = list(pd.date_range(start, end, freq=f"{args.refit_days}D"))
+    only = getattr(args, "only", "")
+    for cycle, cut in enumerate(cuts):
+        until = cuts[cycle + 1] if cycle + 1 < len(cuts) else end + pd.Timedelta(days=1)
+        rows = panel[(panel["date"] >= cut) & (panel["date"] < until) & (bar_no % args.step == 0)]
+        if only:
+            rows = rows[rows["ticker"] == only]
+            if rows.empty:
+                continue
+        try:
+            models = []
+            for h in horizons:
+                past = panel["date"] < cut - purge_gap(h)
+                models.append(PooledTrainer(Path(args.model_dir), h, config.ml_label_threshold, group)
+                              .train(panel[past], returns[h][past]))
+        except MLError as exc:
+            console.print(f"  [dim]{cut:%Y-%m-%d}: skipped, {exc}[/dim]")
+            continue
+
+        X = rows[GROUP_FEATURES[group]].to_numpy(dtype=float)
+        probas = [m.predict_proba(X) for m in models]
+        console.print(f"  [dim]{group} {cut:%Y-%m-%d}: refit, {len(rows)} predictions[/dim]")
+
+        for i, (index, ticker, date) in enumerate(zip(rows.index, rows["ticker"], rows["date"])):
+            source = enriched[ticker]
+            at = int(positions[ticker][date])
+            # Signals and price bands only look at recent bars.
+            recent = replace(source, df=bars[ticker].iloc[max(0, at - 79): at + 1])
+            try:
+                score = analyze(recent, config.signal_weights)
+            except AnalysisError:
+                too_short += 1   # e.g. new listings without a 200-day average
+                continue
+            result = pooled_result(recent, score, models, [p[i] for p in probas])
+            gated = apply_confidence_gate(score, result)
+            entry = float(recent.df["close"].iloc[-1])
+
+            for h, fc in zip(horizons, result.forecasts):
+                outcome = returns[h][index]
+                if pd.isna(outcome):
+                    continue
+                actual = entry * (1 + outcome)
+                actual_dir = _direction(actual, entry, config.ml_label_threshold)
+                records.append(_EvalRecord(
+                    ticker=ticker,
+                    generated_date=date.to_pydatetime(),
+                    evaluated_date=(date + pd.Timedelta(days=h)).to_pydatetime(),
+                    horizon_days=h,
+                    entry_price=entry,
+                    pred_low=fc.low, pred_mid=fc.mid, pred_high=fc.high,
+                    pred_dir=fc.direction, pred_conf=fc.confidence,
+                    composite_score=gated.score, action=gated.action,
+                    score_confidence=gated.confidence,
+                    market_type=source.market_type,
+                    actual_price=actual,
+                    actual_dir=actual_dir,
+                    correct=actual_dir == fc.direction,
+                    price_err_pct=(actual - fc.mid) / fc.mid * 100 if fc.mid else 0.0,
+                    model_used="pooled",
+                    retrain_cycle=cycle,
+                    signals={s.name: s.value for s in score.signals},
+                    high_confidence=fc.high_confidence,
+                ))
+    if too_short:
+        console.print(f"  [dim]{too_short} predictions skipped: under 200 bars of history[/dim]")
+    return records
 
 
 # ── Summary reporting ──────────────────────────────────────────────────────
@@ -668,6 +741,25 @@ def print_summary(
     )
 
 
+def print_baseline(all_eval: list[_EvalRecord], horizons: list[int]) -> None:
+    """Accuracy next to always guessing UP on the same outcomes."""
+    table = Table(title="Accuracy vs Always-UP", show_lines=True, header_style="bold")
+    for name in ("Horizon", "Forecasts", "N", "Accuracy", "Always UP", "Mean Confidence"):
+        table.add_column(name, justify="right")
+    for h in horizons:
+        rows = [r for r in all_eval if r.horizon_days == h]
+        for label, part in (("all", rows), ("high confidence", [r for r in rows if r.high_confidence])):
+            if part:
+                n = len(part)
+                table.add_row(
+                    f"{h}d", label, str(n),
+                    f"{sum(r.correct for r in part) / n:.1%}",
+                    f"{sum(r.actual_dir == 'UP' for r in part) / n:.1%}",
+                    f"{sum(r.pred_conf for r in part) / n:.1%}",
+                )
+    console.print(table)
+
+
 # ── CSV export ─────────────────────────────────────────────────────────────
 
 def _write_csv(records: list[_EvalRecord], path: Path) -> None:
@@ -686,6 +778,8 @@ def _write_csv(records: list[_EvalRecord], path: Path) -> None:
             "price_err_pct":    round(r.price_err_pct, 4),
             "model_used":       r.model_used,
             "retrain_cycle":    r.retrain_cycle,
+            "confidence":       round(r.pred_conf, 4),
+            "high_confidence":  r.high_confidence,
         }
         for r in records
     ]
@@ -731,6 +825,7 @@ def _persist_results_to_db(
 
             short_r = h_map[short_h]
             long_r  = h_map[long_h]
+            ext_r   = h_map.get(horizons[2]) if len(horizons) > 2 else None
 
             # Idempotent: skip if this (ticker, generated_at) already in DB
             exists = (
@@ -748,6 +843,7 @@ def _persist_results_to_db(
                 ticker=ticker,
                 market_type=short_r.market_type,
                 generated_at=gen_date,
+                bar_at=gen_date,
                 model_used=short_r.model_used,
                 current_price=short_r.entry_price,
                 short_horizon=short_h,
@@ -762,6 +858,12 @@ def _persist_results_to_db(
                 long_high=long_r.pred_high,
                 long_direction=long_r.pred_dir,
                 long_confidence=long_r.pred_conf,
+                extended_horizon=ext_r.horizon_days if ext_r else None,
+                extended_low=ext_r.pred_low if ext_r else None,
+                extended_mid=ext_r.pred_mid if ext_r else None,
+                extended_high=ext_r.pred_high if ext_r else None,
+                extended_direction=ext_r.pred_dir if ext_r else None,
+                extended_confidence=ext_r.pred_conf if ext_r else None,
                 composite_score=short_r.composite_score,
                 action=short_r.action,
                 score_confidence=short_r.score_confidence,
@@ -770,7 +872,7 @@ def _persist_results_to_db(
             db.add(pred)
             db.flush()  # populate pred.id before creating AccuracyORM rows
 
-            for r in (short_r, long_r):
+            for r in filter(None, (short_r, long_r, ext_r)):
                 db.add(_AccORM(
                     prediction_id=pred.id,
                     ticker=ticker,
@@ -846,6 +948,8 @@ def _parse_args() -> argparse.Namespace:
                    help="New accuracy records needed to trigger a retrain")
     p.add_argument("--tickers", type=str, default="",
                    help="Comma-separated tickers (default: all DB tickers)")
+    p.add_argument("--only", type=str, default="",
+                   help="Simulate just this DB ticker; a shared model still learns from all")
     p.add_argument("--model-dir", dest="model_dir",
                    type=str, default=".models_sim",
                    help="Directory for simulation model files")
@@ -859,7 +963,29 @@ def _parse_args() -> argparse.Namespace:
                    help="Persist simulation results to the app database")
     p.add_argument("--lstm-epochs", dest="lstm_epochs", type=int, default=20,
                    help="Max LSTM epochs for warmup/retrain during simulation (default: 20)")
+    p.add_argument("--method", type=str, default="",
+                   help="Predictor to simulate (default: PREDICTOR_METHOD from .env)")
+    p.add_argument("--refit-days", dest="refit_days", type=int, default=180,
+                   help="Calendar days between refits (pooled only)")
+    p.add_argument("--test-days", dest="test_days", type=int, default=0,
+                   help="Only simulate the most recent N calendar days (pooled only, 0 = all)")
+    p.add_argument("--threads", type=int, default=0,
+                   help="Max threads for XGBoost and PyTorch (0 = use all cores)")
     return p.parse_args()
+
+
+def _apply_thread_limits(n: int) -> None:
+    """Cap XGBoost (OpenMP) and PyTorch thread pools to n threads."""
+    if n <= 0:
+        return
+    os.environ["OMP_NUM_THREADS"] = str(n)
+    os.environ["MKL_NUM_THREADS"] = str(n)
+    try:
+        import torch
+        torch.set_num_threads(n)
+        torch.set_num_interop_threads(max(1, n // 2))
+    except Exception:
+        pass
 
 
 def main() -> None:
@@ -868,7 +994,11 @@ def main() -> None:
     if args.no_bloomberg:
         os.environ["BLOOMBERG_ENABLED"] = "false"
 
+    _apply_thread_limits(args.threads)
+
     config = load_config()
+    if args.method:
+        config = replace(config, predictor_method=args.method, predictor_method_crypto="")
     model_dir = Path(args.model_dir).resolve()
     model_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -893,7 +1023,15 @@ def main() -> None:
         )
         sys.exit(1)
 
-    horizons = [config.forecast_short, config.forecast_long]
+    if args.only:
+        args.only = args.only.strip().upper()
+        if args.only not in tickers:
+            console.print(f"[red]{args.only} is not an active ticker.[/red]")
+            sys.exit(1)
+        if config.method_for(tickers[args.only]) != "pooled":
+            tickers = {args.only: tickers[args.only]}
+
+    horizons = config.horizons
     console.print(
         f"[bold]Walk-forward simulation[/bold]  "
         f"{len(tickers)} ticker(s)  "
@@ -914,7 +1052,7 @@ def main() -> None:
         elif _device.type == "xpu":
             _dev = "[green]XPU[/green] (Intel oneAPI)"
         else:
-            _dev = "[yellow]CPU[/yellow] (no GPU detected)"
+            _dev = "CPU"
         console.print(f"[dim]LSTM device      → {_dev}[/dim]")
     else:
         console.print("[dim]LSTM device      → [yellow]disabled[/yellow] (PyTorch not installed)[/dim]")
@@ -922,6 +1060,8 @@ def main() -> None:
 
     # ── Per-ticker: fetch → build features → simulate ──────────────────
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
+    n_tickers = len(tickers)
+    history = {**config.history, "stock": args.days, "commodity": args.days}
     all_eval: list[_EvalRecord] = []
     all_retrain: list[_RetrainEvent] = []
     ticker_final_weights: dict[str, object] = {}
@@ -930,6 +1070,23 @@ def main() -> None:
     feature_ok = 0
 
     console.rule("[bold]Running Simulation[/bold]")
+    if config.pooled_groups:
+        from features import build_features_all
+        market = fetch_all(tickers, history, cache, config.max_fetch_workers)
+        enriched_all = build_features_all(market, config.max_compute_workers)
+        shared = {t for t in enriched_all if config.method_for(tickers[t]) == "pooled"}
+        fetch_ok = feature_ok = len(shared)
+        for group in config.pooled_groups:
+            records = simulate_pooled(enriched_all, config, horizons, args, group)
+            if records:
+                console.print(f"[bold]{group} model[/bold]")
+                print_baseline(records, horizons)
+            all_eval += records
+        tickers = {t: m for t, m in tickers.items()
+                   if config.method_for(m) != "pooled" and args.only in ("", t)}
+        if args.save_to_db and all_eval:
+            _persist_results_to_db(all_eval, horizons, config)
+
     with Progress(
         TextColumn("[bold cyan]{task.description:<72}"),
         BarColumn(bar_width=28),
@@ -942,7 +1099,7 @@ def main() -> None:
 
             # Fetch
             market_data = fetch_all(
-                {ticker: market_type}, args.days, cache, config.max_fetch_workers
+                {ticker: market_type}, history, cache, config.max_fetch_workers
             )
             if ticker not in market_data:
                 logger.warning("No market data for %s — skipping", ticker)
@@ -968,7 +1125,7 @@ def main() -> None:
             )
             ev, re, final_w, final_blends = simulate_ticker(
                 full=enriched,
-                config=config,
+                config=replace(config, predictor_method=config.method_for(market_type)),
                 horizons=horizons,
                 model_dir=model_dir,
                 args=args,
@@ -989,7 +1146,7 @@ def main() -> None:
                 logger.info("DB: inserted %d record(s) for %s", n, ticker)
 
     console.print(
-        f"[green]✓[/green] Processed {feature_ok}/{len(tickers)} ticker(s) "
+        f"[green]✓[/green] Processed {feature_ok}/{n_tickers} ticker(s) "
         f"({fetch_ok} fetched, {feature_ok} features built)\n"
     )
 
@@ -1002,6 +1159,7 @@ def main() -> None:
         return
 
     print_summary(all_eval, all_retrain, horizons)
+    print_baseline(all_eval, horizons)
 
     if args.output:
         _write_csv(all_eval, Path(args.output))
@@ -1011,6 +1169,12 @@ def main() -> None:
         prod = Path(config.model_dir).resolve()
         prod.mkdir(parents=True, exist_ok=True, mode=0o700)
         copied = 0
+        if config.pooled_groups:
+            from prediction.pooled import update_pooled
+            update_pooled(enriched_all, model_dir, horizons, config.ml_label_threshold, 0,
+                          config.pooled_groups)
+            for f in model_dir.glob("_pooled_context.parquet"):
+                shutil.copy2(f, prod / f.name)
         for f in model_dir.glob("*.json"):
             shutil.copy2(f, prod / f.name)
             sidecar = f.with_suffix(".json.sha256")

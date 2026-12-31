@@ -51,9 +51,7 @@ def add_autocorrelation(df: pd.DataFrame, lags: list[int] = [1, 5]) -> pd.DataFr
     """
     result = df.copy()
     for lag in lags:
-        result[f"autocorr_lag{lag}"] = (
-            result["log_returns"]
-            .rolling(30)
-            .apply(lambda x: x.autocorr(lag=lag), raw=False)
-        )
+        # Same as Series.autocorr on each 30-bar window, computed in one pass
+        returns = result["log_returns"]
+        result[f"autocorr_lag{lag}"] = returns.rolling(30 - lag).corr(returns.shift(lag))
     return result

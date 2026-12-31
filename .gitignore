@@ -210,3 +210,8 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Collected headlines and analyst forecasts
+news.db
+analysts.db*
+insiders.parquet

@@ -44,17 +44,17 @@ def analyze(data: EnrichedData, weights, snapshot=None) -> CompositeScore:
 
 def analyze_all(
     enriched: dict[str, EnrichedData],
-    weights,
+    weights: dict[str, SignalWeights],
     max_workers: int = 4,
 ) -> dict[str, CompositeScore]:
-    """Run analyze for all tickers in parallel (ProcessPoolExecutor).
+    """Run analyze for all tickers in parallel, each with its own weights.
 
     Failed tickers are logged and excluded from the result.
     """
     results: dict[str, CompositeScore] = {}
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         futures = {
-            executor.submit(analyze, data, weights): ticker
+            executor.submit(analyze, data, weights[ticker]): ticker
             for ticker, data in enriched.items()
         }
         for future in as_completed(futures):

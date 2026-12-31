@@ -14,11 +14,11 @@ router = APIRouter(prefix="/predictions", tags=["predictions"])
 @router.get("/", response_model=list[StoredPredictionSchema],
             dependencies=[Depends(verify_api_key)])
 def list_latest_predictions(db: Session = Depends(get_db)) -> list[StoredPredictionSchema]:
-    """One latest prediction per ticker."""
-    from storage.repository import PredictionRepository
-    pred_repo = PredictionRepository(db)
-    records = pred_repo.get_all_latest()
-    return [StoredPredictionSchema.model_validate(r) for r in records]
+    """One latest prediction per active ticker."""
+    from storage.repository import PredictionRepository, TickerRepository
+    active = TickerRepository(db).get_all_active()
+    records = PredictionRepository(db).get_all_latest()
+    return [StoredPredictionSchema.model_validate(r) for r in records if r.ticker in active]
 
 
 @router.get("/{ticker}/history", response_model=list[StoredPredictionSchema],

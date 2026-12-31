@@ -6,15 +6,57 @@ import logging
 import pandas as pd
 import streamlit as st
 
+from ui.formatting import call_text, display_price, range_text
+
 from ui.api_client import APIClient
 
 logger = logging.getLogger(__name__)
 
 
-def _action_colour(action: str) -> str:
-    mapping = {"BUY": "#00c853", "SELL": "#d50000", "HOLD": "#ffa000",
-               "STRONG_BUY": "#00e676", "STRONG_SELL": "#ff1744"}
-    return mapping.get(action.upper(), "#ffffff")
+def stock_views(client: APIClient) -> tuple[dict[str, str], dict[str, str]]:
+    """Place in the 7-day ranking and valuation per ticker, where there is one."""
+    try:
+        week = next((s for s in client.suggestions() if s["horizon_days"] == 7), None)
+        report = client.strategies()
+    except Exception as exc:
+        logger.error("Cannot load the stock views: %s", exc)
+        return {}, {}
+    companies = report["companies"] if report else []
+    ranks = {}
+    if week:
+        ranked = {c["ticker"] for c in companies if c["in_index"]}    # others are never picks
+        ranks = {r["ticker"]: f"{r['rank']} of {week['n_ranked']}"
+                 for r in week["suggestions"] if r["ticker"] in ranked}
+    return ranks, {c["ticker"]: c["valuation"] for c in companies if c["valuation"] != "Unknown"}
+
+
+def _load_setups(client: APIClient) -> list[dict]:
+    try:
+        return client.ticker_setups()
+    except Exception as exc:
+        logger.error("Cannot load the setup progress: %s", exc)
+        return []
+
+
+def _setup_progress(client: APIClient) -> None:
+    """How far newly added tickers are, updated until they are ready."""
+    def show() -> None:
+        setups = _load_setups(client)
+        watched = st.session_state.setdefault("setup_watched", set())
+        watched.update(s["symbol"] for s in setups if s["state"] != "done")
+        for s in setups:
+            if s["symbol"] not in watched:
+                continue       # finished before this page was opened
+            box = {"done": st.success, "failed": st.warning}.get(s["state"], st.info)
+            box(f"**{s['symbol']}** · {s['message']}")
+        seen = {s["symbol"]: s["message"] for s in setups}
+        changed = st.session_state.get("setup_seen", seen) != seen
+        st.session_state["setup_seen"] = seen
+        if changed:
+            st.rerun()     # the table below has something new to show
+
+    busy = any(s["state"] in ("waiting", "running") for s in _load_setups(client))
+    st.fragment(show, run_every=5 if busy else None)()
 
 
 def render(client: APIClient) -> None:
@@ -61,6 +103,7 @@ def render(client: APIClient) -> None:
         else:
             st.info("No tickers yet. Add one above.")
 
+    _setup_progress(client)
     st.divider()
 
     # ── Controls ─────────────────────────────────────────────────────────────
@@ -87,8 +130,8 @@ def render(client: APIClient) -> None:
     if run_one and analyze_sym:
         with st.spinner(f"Analyzing {analyze_sym}…"):
             try:
-                result = client.analyze(analyze_sym)
-                st.success(f"{analyze_sym}: {result.get('score', {}).get('action', '?')}")
+                client.analyze(analyze_sym)
+                st.success(f"{analyze_sym} analyzed.")
                 st.rerun()
             except Exception as exc:
                 logger.error("Analysis failed for %s: %s", analyze_sym, exc)
@@ -132,33 +175,43 @@ def render(client: APIClient) -> None:
     # Fetch accuracy summaries for all tickers that have predictions
     pred_tickers = list({p["ticker"] for p in predictions})
     acc_map: dict[str, dict[int, float | None]] = {}
+    up_map: dict[str, dict[int, float | None]] = {}
     for sym in pred_tickers:
         try:
             summaries = client.accuracy_summary(sym)
             acc_map[sym] = {s["horizon_days"]: s["direction_accuracy_pct"] if s["n_evaluated"] > 0 else None
                             for s in summaries}
+            up_map[sym] = {s["horizon_days"]: s.get("always_up_accuracy_pct") for s in summaries}
         except Exception:
             acc_map[sym] = {}
 
+    def _pct(value: float | None) -> str:
+        return f"{value:.1f}%" if value is not None else "—"
+
+    signals, valuations = stock_views(client)
     rows = []
     for p in predictions:
         sym = p["ticker"]
-        sh, lh = p["short_horizon"], p["long_horizon"]
-        acc = acc_map.get(sym, {})
-        sh_acc = acc.get(sh)
-        lh_acc = acc.get(lh)
-        rows.append({
+        parts = [(p[f"{n}_horizon"], n) for n in ("short", "long", "extended") if p.get(f"{n}_horizon")]
+        acc, up = acc_map.get(sym, {}), up_map.get(sym, {})
+        row = {
             "Ticker": sym,
             "Type": p["market_type"],
-            "Action": p["action"],
-            "Current $": round(p["current_price"], 2),
-            "Score": round(p["composite_score"], 3),
-            f"{sh}d Mid $": round(p["short_mid"], 2),
-            f"{sh}d Dir": p["short_direction"],
-            f"{lh}d Mid $": round(p["long_mid"], 2),
-            f"{lh}d Dir": p["long_direction"],
-            f"{sh}d Acc %": f"{sh_acc:.1f}%" if sh_acc is not None else "—",
-            f"{lh}d Acc %": f"{lh_acc:.1f}%" if lh_acc is not None else "—",
+            "7-day ranking": signals.get(sym, "—"),
+            "Valuation": valuations.get(sym, "—"),
+            "Current $": display_price(p["current_price"]),
+        }
+        for h, n in parts:
+            row[f"{h}d call"] = call_text(p.get(f"{n}_chance_up"))
+        for h, n in parts:
+            row[f"{h}d usual range"] = range_text(p[f"{n}_low"], p[f"{n}_high"])
+        for h, _ in parts:
+            row[f"{h}d models right"] = _pct(acc.get(h))
+            row[f"{h}d Always-UP"] = _pct(up.get(h))
+        rows.append({
+            **row,
+            "Indicator signal": p["action"],
+            "Indicator score": round(p["composite_score"], 3),
             "Model": p["model_used"],
             "Generated": p["generated_at"][:16],
         })
@@ -166,18 +219,9 @@ def render(client: APIClient) -> None:
     df = pd.DataFrame(rows)
 
     def _style_cell(val, col: str) -> str:
-        if col == "Action":
-            return f"color: {_action_colour(str(val))}; font-weight: bold"
-        if col.endswith("Dir"):
-            colours = {"UP": "color: #00c853", "DOWN": "color: #d50000", "FLAT": "color: #ffa000"}
-            return colours.get(str(val), "")
-        if col.endswith("Acc %") and isinstance(val, str) and val != "—":
-            pct = float(val.rstrip("%"))
-            if pct >= 60:
-                return "color: #00c853"
-            if pct >= 50:
-                return "color: #ffa000"
-            return "color: #d50000"
+        if col.endswith("call"):
+            colours = {"Up": "color: #00c853", "Down": "color: #d50000", "Even": "color: #ffa000"}
+            return colours.get(str(val).split(" ")[0], "")
         return ""
 
     styled = df.style.apply(
@@ -190,6 +234,16 @@ def render(client: APIClient) -> None:
         on_select="rerun",
         selection_mode="single-row",
     )
+    st.caption("**Call:** the likelier direction and its chance, from how often this ticker and its "
+               "market rose over as many days before. A dash means the forecast is older than this "
+               "column. **Usual range:** about 4 in 5 outcomes end inside it, given how much the price moves "
+               "now. It shows risk, not direction. **7-day ranking:** place among S&P 500 stocks; the "
+               "best 20 are under Top picks, with how far to trust them. **Valuation** is explained "
+               "under Strategies. **Models right** is how often the price models' own past calls, listed "
+               "under Forecasts, were right; compare it with **Always-UP**, what saying \"up\" every time would have scored. **Indicator "
+               "signal** is not advice: past signals did no better than the ticker's average.")
+    made = sorted(p["generated_at"][:16].replace("T", " ") for p in predictions)
+    st.caption(f"Forecasts made between {made[0]} and {made[-1]} UTC.")
     selected_rows = selection.selection.get("rows", [])
     if selected_rows:
         clicked_ticker = df.iloc[selected_rows[0]]["Ticker"]

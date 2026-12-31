@@ -6,9 +6,11 @@ from config import AppConfig, load_config
 from data import fetch_all
 from data.cache import DataCache
 from data.models import TickerReport
+from prediction.labels import last_bar_date
 from features import build_features_all
 from analysis import analyze_all
-from prediction import get_predictor
+from prediction import PredictorSet
+from prediction.pooled_predictor import apply_confidence_gate
 from output import render_all
 from storage.session import init_db, get_session
 from storage.repository import TickerRepository
@@ -46,7 +48,7 @@ def run_pipeline(config: AppConfig) -> list[TickerReport]:
     logger.info("Fetching market data for %d ticker(s)...", len(tickers))
     market_data = fetch_all(
         tickers=tickers,
-        days=config.historical_days,
+        days=config.history,
         cache=cache,
         max_workers=config.max_fetch_workers,
     )
@@ -61,24 +63,25 @@ def run_pipeline(config: AppConfig) -> list[TickerReport]:
         return []
 
     logger.info("Running analysis for %d ticker(s)...", len(enriched))
-    scores = analyze_all(enriched, config.signal_weights, max_workers=config.max_compute_workers)
+    scores = analyze_all(enriched, dict.fromkeys(enriched, config.signal_weights), max_workers=config.max_compute_workers)
 
     logger.info("Generating forecasts...")
-    predictor = get_predictor(config.predictor_method, Path(config.model_dir))
-    horizons = [config.forecast_short, config.forecast_long]
+    predictors = PredictorSet(config)
+    predictors.prepare(enriched)
 
     reports: list[TickerReport] = []
     for ticker, score in scores.items():
         if ticker not in enriched:
             continue
         try:
-            prediction = predictor.predict(enriched[ticker], score, horizons)
+            prediction = predictors.predict(enriched[ticker], score)
             reports.append(TickerReport(
                 ticker=ticker,
                 market_type=enriched[ticker].market_type,
-                score=score,
+                score=apply_confidence_gate(score, prediction),
                 prediction=prediction,
                 generated_at=datetime.now(timezone.utc),
+                bar_at=last_bar_date(enriched[ticker]),
             ))
         except Exception as exc:
             logger.warning("Prediction failed for %s: %s", ticker, exc)

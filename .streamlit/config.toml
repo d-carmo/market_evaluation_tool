@@ -1,0 +1,3 @@
+[client]
+# Hides the automatic list of ui/pages files, which are not standalone pages
+showSidebarNavigation = false

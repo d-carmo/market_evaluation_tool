@@ -342,13 +342,11 @@ def check_and_evaluate(db: Session, config: AppConfig) -> list[AccuracyORM]:
     """Evaluate past-horizon predictions, trigger XGB + LSTM retrain,
     update signal weights and blend weights."""
 
-def optimize_weights(ticker: str, db: Session, global_weights: SignalWeights,
-                     min_records: int = 20) -> SignalWeights | None:
-    """Adjust all 7 signal weights from accuracy records. Returns None if no change."""
+def update_signal_weights(ticker: str, db: Session, global_weights: SignalWeights) -> None:
+    """Recompute the 7 signal weights from the ticker's latest scored forecasts."""
 
-def optimize_blend_weights(ticker: str, db, xgb_accuracy: float | None,
-                            lstm_accuracy: float | None) -> None:
-    """Nudge xgb_blend / lstm_blend toward the more accurate model."""
+def update_blend_weights(ticker: str, db: Session) -> None:
+    """Recompute the XGB / LSTM / RF blend weights from the latest scored forecasts."""
 ```
 
 ---

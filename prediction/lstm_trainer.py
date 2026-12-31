@@ -10,7 +10,8 @@ Output: probabilities over [DOWN=0, FLAT=1, UP=2]
 
 Training mirrors XGBoostTrainer:
 - Same forward-looking direction labels.
-- Min-max normalisation per-feature over the training set.
+- Standard scaling per feature over the training set.
+- Early stopping and calibration on a recent holdout, then a refit on all rows.
 - Saves {ticker}_{horizon}d_lstm.pt (state-dict + scaler params) alongside the
   SHA-256 sidecar used by XGBoostTrainer for integrity verification.
 
@@ -23,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Optional
@@ -39,6 +41,8 @@ from prediction.trainer import (
     _get_lock,
     _safe_ticker_slug,
 )
+from prediction.labels import bar_dates
+from prediction.validation import apply_temperature, fit_temperature, purged_holdout
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,8 @@ _HIDDEN     = 128
 _NUM_LAYERS = 2
 _DROPOUT    = 0.2
 _LR         = 1e-3
+_PATIENCE   = 5     # epochs without holdout improvement before stopping
+_MAX_THREADS = 4
 _LABEL_MAP  = {-1: 0, 0: 1, 1: 2}
 _LABEL_NAMES= {0: "DOWN", 1: "FLAT", 2: "UP"}
 
@@ -63,17 +69,21 @@ def _torch_available() -> bool:
 
 
 def _get_device():
-    """Return the best available torch.device: XPU > CUDA > CPU.
+    """The LSTM_DEVICE setting if given, else CUDA, else CPU.
 
-    PyTorch 2.4+ exposes torch.xpu natively — no third-party extension needed.
+    Intel GPUs ("xpu") are not chosen by default: for a network this small, one took
+    30 s per training where the CPU took 7 s.
     """
     import torch
+    if os.getenv("LSTM_DEVICE"):
+        return torch.device(os.environ["LSTM_DEVICE"])
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        return torch.device("xpu")
-    return torch.device("cpu")
+
+def _limit_threads() -> None:
+    """Keep PyTorch to a few CPU threads: with all 16, training took over 40 s instead of 8."""
+    import torch
+    torch.set_num_threads(min(_MAX_THREADS, torch.get_num_threads()))
 
 
 def _build_model(n_features: int, hidden: int = _HIDDEN, num_layers: int = _NUM_LAYERS):
@@ -102,6 +112,13 @@ def _build_model(n_features: int, hidden: int = _HIDDEN, num_layers: int = _NUM_
             return self.fc2(out)         # logits
 
     return _LSTMNet()
+
+
+def _scaler(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-feature mean and standard deviation (constant features get std 1)."""
+    std = rows.std(axis=0)
+    std[std == 0] = 1.0
+    return rows.mean(axis=0), std
 
 
 class LSTMTrainer:
@@ -184,11 +201,12 @@ class LSTMTrainer:
             return None
 
         import torch
+        _limit_threads()
         with torch.no_grad():
             tensor = torch.tensor(X, dtype=torch.float32).unsqueeze(0)  # (1, seq, feat)
             logits = model(tensor)
             proba = torch.softmax(logits, dim=-1).squeeze(0).numpy()
-        return proba  # shape (3,)
+        return apply_temperature(proba, scaler.get("temperature", 1.0))  # shape (3,)
 
     # ── private ───────────────────────────────────────────────────────────────
 
@@ -219,10 +237,7 @@ class LSTMTrainer:
         return seq
 
     def _train(self, data: EnrichedData):
-        import torch
-        import torch.nn as nn
-        from torch.utils.data import DataLoader, TensorDataset
-
+        _limit_threads()
         device = _get_device()
         logger.debug("LSTM training device: %s", device)
 
@@ -235,50 +250,66 @@ class LSTMTrainer:
             self.horizon,
             self.threshold,
         )
-        valid_idx = labels.dropna().index
-        # Align matrix rows with valid label index
-        df_idx = _add_derived(data.df).index
-        valid_pos = [i for i, idx in enumerate(df_idx) if idx in valid_idx]
-        if len(valid_pos) < self.seq_len + 30:
+        known = labels.notna().to_numpy()
+        if known.sum() < self.seq_len + 30:
             return None, None
 
-        mat_valid = mat[valid_pos]
-        y_raw = labels.loc[valid_idx].astype(int).values
-        y = np.array([_LABEL_MAP[v] for v in y_raw])
-
+        # Each window ends on the labelled bar itself, exactly as at inference.
+        ends = np.array([i for i in range(self.seq_len - 1, len(mat)) if known[i]])
+        if len(ends) < 30:
+            return None, None
+        y = labels.to_numpy()[ends].astype(np.int64) + 1   # -1/0/1 -> 0/1/2
         if len(np.unique(y)) < 2:
             return None, None
 
-        # Min-max scaler (fitted on training set)
-        mean = mat_valid.mean(axis=0)
-        std  = mat_valid.std(axis=0)
-        std[std == 0] = 1.0
-        mat_scaled = (mat_valid - mean) / std
+        # Pick the epoch count and calibrate on a recent holdout, then refit on everything.
+        epochs, temperature = self.epochs, 1.0
+        fit, hold = purged_holdout(bar_dates(data.df.index)[ends], self.horizon)
+        if fit.sum() >= 30 and hold.sum() >= 10:
+            mean, std = _scaler(mat[: ends[fit][-1] + 1])
+            scaled = (mat - mean) / std
+            _, epochs, proba = self._fit(
+                self._windows(scaled, ends[fit]), y[fit], self.epochs, device,
+                holdout=(self._windows(scaled, ends[hold]), y[hold]),
+            )
+            temperature = fit_temperature(proba, y[hold])
 
-        # Build sliding-window sequences
-        X_seqs, y_seqs = [], []
-        for i in range(self.seq_len, len(mat_scaled)):
-            X_seqs.append(mat_scaled[i - self.seq_len: i])
-            y_seqs.append(y[i])
+        mean, std = _scaler(mat[: ends[-1] + 1])
+        model, _, _ = self._fit(
+            self._windows((mat - mean) / std, ends), y, epochs, device)
 
-        if len(X_seqs) < 30:
-            return None, None
+        # Back to CPU for serialisation — keeps .pt files device-agnostic
+        return model.cpu().eval(), {
+            "mean": mean.tolist(),
+            "std":  std.tolist(),
+            "temperature": temperature,
+        }
 
-        X_t = torch.tensor(np.array(X_seqs, dtype=np.float32))
-        y_t = torch.tensor(np.array(y_seqs, dtype=np.int64))
+    def _windows(self, scaled: np.ndarray, ends: np.ndarray) -> np.ndarray:
+        """Stack the seq_len rows ending at (and including) each position in `ends`."""
+        return np.stack([scaled[e - self.seq_len + 1: e + 1] for e in ends]).astype(np.float32)
 
-        dataset = TensorDataset(X_t, y_t)
-        loader  = DataLoader(dataset, batch_size=self.batch_size, shuffle=True,
-                             pin_memory=(device.type in ("cuda", "xpu")), num_workers=0)
+    def _fit(self, X: np.ndarray, y: np.ndarray, epochs: int, device, holdout=None):
+        """Train for up to `epochs`. Returns (model, best_epoch_count, holdout_proba).
 
-        n_feat = X_t.shape[-1]
-        model = _build_model(n_feat, self.hidden).to(device)
+        With a holdout, stops once its loss has not improved for _PATIENCE epochs.
+        """
+        import torch
+        import torch.nn as nn
+        from torch.utils.data import DataLoader, TensorDataset
+
+        loader = DataLoader(
+            TensorDataset(torch.tensor(X), torch.tensor(y)),
+            batch_size=self.batch_size, shuffle=True,
+            pin_memory=(device.type in ("cuda", "xpu")), num_workers=0,
+        )
+        model = _build_model(X.shape[-1], self.hidden).to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=_LR)
         criterion = nn.CrossEntropyLoss()
 
-
-        model.train()
-        for _epoch in range(self.epochs):
+        best_loss, best_epoch, best_proba = float("inf"), epochs, None
+        for epoch in range(1, epochs + 1):
+            model.train()
             for xb, yb in loader:
                 xb, yb = xb.to(device), yb.to(device)
                 optimizer.zero_grad()
@@ -286,14 +317,18 @@ class LSTMTrainer:
                 loss.backward()
                 optimizer.step()
 
-        model.eval()
-        # Move model back to CPU for serialisation — keeps .pt files device-agnostic
-        model = model.cpu()
-        scaler_params = {
-            "mean": mean.tolist(),
-            "std":  std.tolist(),
-        }
-        return model, scaler_params
+            if holdout is None:
+                continue
+            model.eval()
+            with torch.no_grad():
+                logits = model(torch.tensor(holdout[0]).to(device)).cpu()
+            loss = float(criterion(logits, torch.tensor(holdout[1])))
+            if loss < best_loss:
+                best_loss, best_epoch = loss, epoch
+                best_proba = torch.softmax(logits, dim=-1).numpy()
+            elif epoch - best_epoch >= _PATIENCE:
+                break
+        return model, best_epoch, best_proba
 
     def _save(self, model, scaler_params: dict, ticker: str) -> None:
         import torch

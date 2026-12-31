@@ -31,7 +31,15 @@ class AppConfig:
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     predictor_method: str = "ml"
+    suggestion_history_days: int = 4000  # price bars used to train the stock ranking
+    news_db: str = "news.db"             # headlines from scripts/collect_news.py
+    analysts_db: str = "analysts.db"     # saved analyst forecasts and rating changes
+    suggestion_retrain_days: int = 30    # retrain and retest the ranking when older
+    predictor_method_crypto: str = ""   # crypto only; empty = same as predictor_method
+    historical_days_crypto: int = 4000  # long enough to cover several halving cycles
     ml_label_threshold: float = 0.005
+    forecast_extended: int = 30       # third horizon in days; 0 turns it off
+    pooled_retrain_days: int = 7      # retrain the shared model when older than this
     retrain_min_records: int = 30
     accuracy_check_interval_hours: int = 1
     analysis_refresh_hours: int = 3
@@ -57,6 +65,29 @@ class AppConfig:
     mysql_user: str = "market_eval"
     mysql_password: str = ""
     mysql_database: str = "market_eval"
+
+    def method_for(self, market_type: str) -> str:
+        """Predictor method for a market type; crypto can have its own."""
+        if market_type == "crypto" and self.predictor_method_crypto:
+            return self.predictor_method_crypto
+        return self.predictor_method
+
+    @property
+    def pooled_groups(self) -> tuple[str, ...]:
+        """Asset groups whose shared model is in use: "stock" and/or "crypto"."""
+        return tuple(g for g in ("stock", "crypto") if self.method_for(g) == "pooled")
+
+    @property
+    def history(self) -> dict[str, int]:
+        """Days of price history to fetch, by market type."""
+        return {"stock": self.historical_days, "commodity": self.historical_days,
+                "crypto": self.historical_days_crypto}
+
+    @property
+    def horizons(self) -> list[int]:
+        """Forecast horizons in days: short, long and (if enabled) extended."""
+        extended = [self.forecast_extended] if self.forecast_extended > 0 else []
+        return [self.forecast_short, self.forecast_long, *extended]
 
     @property
     def db_url(self) -> str:
@@ -123,7 +154,15 @@ def load_config() -> AppConfig:
         api_host=os.getenv("API_HOST", "127.0.0.1"),
         api_port=_get_int("API_PORT", 8000),
         predictor_method=os.getenv("PREDICTOR_METHOD", "ensemble"),
+        predictor_method_crypto=os.getenv("PREDICTOR_METHOD_CRYPTO", "").strip(),
+        suggestion_history_days=_get_int("SUGGESTION_HISTORY_DAYS", 4000),
+        news_db=os.getenv("NEWS_DB", "news.db"),
+        analysts_db=os.getenv("ANALYSTS_DB", "analysts.db"),
+        suggestion_retrain_days=_get_int("SUGGESTION_RETRAIN_DAYS", 30),
+        historical_days_crypto=_get_int("HISTORICAL_DAYS_CRYPTO", 4000),
         ml_label_threshold=_get_float("ML_LABEL_THRESHOLD", 0.005),
+        forecast_extended=_get_int("FORECAST_EXTENDED", 30),
+        pooled_retrain_days=_get_int("POOLED_RETRAIN_DAYS", 7),
         retrain_min_records=_get_int("RETRAIN_MIN_RECORDS", 30),
         accuracy_check_interval_hours=_get_int("ACCURACY_CHECK_INTERVAL_HOURS", 1),
         analysis_refresh_hours=_get_int("ANALYSIS_REFRESH_HOURS", 3),
