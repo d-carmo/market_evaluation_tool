@@ -102,7 +102,8 @@ def refresh_suggestions(
 
 
 def run_update(config: AppConfig) -> None:
-    """Update suggestions, then strategies, in a session of its own. Never raises."""
+    """Update suggestions, strategies and news signals in a session of its own. Never raises."""
+    from news_signals import update_news_signals
     from storage.session import get_session
     from strategies import update_strategies
     from suggestions import update_suggestions
@@ -117,5 +118,11 @@ def run_update(config: AppConfig) -> None:
         logger.info("Strategies updated")
     except Exception as exc:
         logger.error("Strategies update failed: %s", exc)
+        db.rollback()
+    try:
+        update_news_signals(db, config)
+        logger.info("News signals updated")
+    except Exception as exc:
+        logger.error("News signals update failed: %s", exc)
     finally:
         db.close()

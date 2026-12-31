@@ -204,7 +204,7 @@ SELL) is background only: past signals did no better than the ticker's average. 
 columns show historical direction accuracy for that ticker once enough evaluations
 have accumulated.
 
-The page has three tabs. **My tickers** is the table above. **Top picks** ranks your stocks
+The page has four tabs. **My tickers** is the table above. **Top picks** ranks your stocks
 against the S&P 500 (`universe.csv`) for each horizon and shows:
 
 - a **suggested trade block**: which companies to buy together, when to buy and sell, and the
@@ -231,7 +231,20 @@ against the S&P 500 (`universe.csv`) for each horizon and shows:
 Company accounts come from SEC filings and refresh weekly (the first download takes about
 5 minutes). To run it by hand: `python strategies.py`, after `python suggestions.py`.
 
-Both tabs update daily while the API runs, with **Update now**, or with `python suggestions.py`.
+**News & events** shows where news has been worth something in testing:
+
+- **Companies in the news** — S&P 500 stocks that moved over 3 times their usual day with 3 or more
+  headlines, which tended to keep going the same way for a week
+- **Coming up** — Fed decisions, US jobs and inflation reports, with how much bigger moves usually are
+- **Next Fed decision** — what Treasury bills point to, and how often that was right
+- **Crypto launches** — a warning around new funds, futures and listings
+- **How the patterns have done** — five-year record, and a log of every new case with its result
+
+It needs fresh headlines: run `python scripts/collect_news.py` daily. Dates live in `market_events.csv`,
+which you can edit; add crypto launches there. Fed outcomes are filled in from the Fed's website. Add the
+next year's report and meeting dates each December. By hand: `python news_signals.py`.
+
+These tabs update daily while the API runs, with **Update now**, or with `python suggestions.py`.
 Rankings are for research, not financial advice.
 
 Use **Manage Tickers** to add or remove symbols. Use **Analyze All** to refresh every
@@ -291,8 +304,8 @@ python scripts/collect_news.py                  # the last 7 days
 python scripts/collect_news.py --from 2017-01   # backfill to today
 ```
 
-Headlines go to `news.db` and appear on the Top picks tab. They did not improve the
-ranking in testing, so no model uses them. The script obeys each site's
+Headlines go to `news.db`. They appear on the Top picks tab and drive the company signals on the
+News & events tab. They did not improve the ranking in testing, so no model uses them. The script obeys each site's
 robots.txt and skips what is not allowed. Check each site's terms of use first.
 
 Insiders' trades (for testing only) need a contact address, which the SEC asks of automated tools:

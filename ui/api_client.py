@@ -71,6 +71,9 @@ class APIClient:
     def trade_blocks(self) -> list[dict]:
         return self._get("/suggestions/blocks")
 
+    def news(self) -> dict | None:
+        return self._get("/news/")
+
     def strategies(self) -> dict | None:
         return self._get("/strategies/")
 

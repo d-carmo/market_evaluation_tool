@@ -9,8 +9,8 @@ from sqlalchemy.orm import Session, selectinload
 
 from data.models import AccuracyRecord, StoredPrediction, TickerReport
 from storage.orm_models import (
-    AccuracyORM, PaperHoldingORM, PredictionRecord, SentimentSnapshotORM, SuggestionORM, TickerRecord,
-    TickerWeightsORM,
+    AccuracyORM, NewsCaseORM, PaperHoldingORM, PredictionRecord, SentimentSnapshotORM, SuggestionORM,
+    TickerRecord, TickerWeightsORM,
 )
 
 logger = logging.getLogger(__name__)
@@ -387,6 +387,37 @@ class PaperRepository:
         for r in self._db.query(PaperHoldingORM).order_by(PaperHoldingORM.id):
             out.setdefault(r.strategy, {}).setdefault(pd.Timestamp(r.formed_at), []).append(r.ticker)
         return out
+
+
+class NewsCaseRepository:
+    """Live log of the news patterns: cases are added once and never changed, only completed."""
+
+    def __init__(self, db: Session) -> None:
+        self._db = db
+
+    def sync(self, cases) -> int:
+        """Add new cases of a DataFrame and fill in results that are now known. Returns new cases."""
+        stored = {(r.pattern, r.ticker, r.event_on, r.days): r for r in self._db.query(NewsCaseORM)}
+        added = 0
+        for c in cases.itertuples(index=False):
+            key = (c.pattern, c.ticker, c.event_on.to_pydatetime(), int(c.days))
+            row = stored.get(key)
+            if row is None:
+                row = NewsCaseORM(pattern=c.pattern, ticker=c.ticker, event_on=key[2], days=key[3],
+                                  direction=int(c.direction), detail=c.detail[:200],
+                                  seen_at=datetime.now(timezone.utc).replace(tzinfo=None))
+                self._db.add(row)
+                added += 1
+            if row.result is None and c.result == c.result and c.usual == c.usual:     # not NaN
+                row.result, row.usual = float(c.result), float(c.usual)
+        self._db.commit()
+        return added
+
+    def all(self) -> list[dict]:
+        """Every logged case, newest first."""
+        rows = self._db.query(NewsCaseORM).order_by(NewsCaseORM.event_on.desc(), NewsCaseORM.id)
+        return [{k: getattr(r, k) for k in ("pattern", "ticker", "event_on", "days", "direction", "detail",
+                                            "seen_at", "result", "usual")} for r in rows]
 
 
 class SentimentRepository:

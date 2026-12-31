@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, relationship
 
 # Explicit lengths on all String columns so the schema is compatible with
@@ -157,6 +157,26 @@ class PaperHoldingORM(Base):
     strategy  = Column(String(20), nullable=False, index=True)
     formed_at = Column(DateTime, nullable=False)    # price date used; bought at the next open
     ticker    = Column(String(20), nullable=False)
+
+
+class NewsCaseORM(Base):
+    """One case of a news pattern seen after its rules were fixed, later completed with its result."""
+    __tablename__ = "news_cases"
+
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    pattern   = Column(String(20), nullable=False)
+    ticker    = Column(String(20), nullable=False)
+    event_on  = Column(DateTime, nullable=False)
+    days      = Column(Integer, nullable=False)       # holding period in days
+    direction = Column(Integer, nullable=False)       # 1 = expected to rise, -1 = to fall
+    detail    = Column(String(200), nullable=False)
+    seen_at   = Column(DateTime, nullable=False)      # when the app first recorded it
+    result    = Column(Float, nullable=True)          # NULL until the period has passed
+    usual     = Column(Float, nullable=True)          # what was usual over the same period
+
+    __table_args__ = (
+        UniqueConstraint("pattern", "ticker", "event_on", "days", name="uq_news_case"),
+    )
 
 
 class SentimentSnapshotORM(Base):

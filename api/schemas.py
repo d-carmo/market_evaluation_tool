@@ -463,3 +463,99 @@ class StrategyReportSchema(BaseModel):
     shortlists: dict[str, ShortlistSchema] = {}
     crypto: Optional[CryptoReportSchema] = None
     paper: dict[str, str | list[str | float | None] | None]
+
+
+# ── News & events ─────────────────────────────────────────────────────────────
+
+class PatternRecordSchema(BaseModel):
+    pattern: str
+    days: int                          # 0 = until the next Fed meeting
+    n: int
+    lead: Optional[float] = None       # against usual, in the expected direction
+    low: Optional[float] = None        # 95% range; None with cases in fewer than 5 months
+    high: Optional[float] = None
+    right: Optional[float] = None      # share that went the expected way
+    result: Optional[float] = None     # what the price did, on average
+
+
+class NewsLinkSchema(BaseModel):
+    headline: str
+    url: str
+
+
+class CompanySignalSchema(BaseModel):
+    ticker: str
+    name: str
+    in_watchlist: bool
+    event_on: date
+    direction: int
+    move: float
+    size: float                        # in usual daily moves
+    headlines: int
+    since_open: Optional[float] = None
+    watch_until: date
+    links: list[NewsLinkSchema]
+
+
+class LaunchSchema(BaseModel):
+    date: date
+    name: str
+    ticker: str
+
+
+class RiseTalkSchema(BaseModel):
+    since: date
+    meeting: date
+
+
+class RateOutlookSchema(BaseModel):
+    meeting: date
+    days_left: int
+    call: str                          # cut, hold or rise
+    rate: float
+    bills: float
+    n: int
+    right: float
+    hold_share: float
+    call_n: int
+    call_right: Optional[float] = None
+
+
+class CalendarEntrySchema(BaseModel):
+    date: date
+    kind: str
+    name: Optional[str] = None
+
+
+class DaySizeSchema(BaseModel):
+    n: int
+    ratio: float                       # 1.2 = moves are 20% bigger than on other days
+
+
+class NewsCaseSchema(BaseModel):
+    pattern: str
+    ticker: str
+    event_on: datetime
+    days: int
+    direction: int
+    detail: str
+    seen_at: datetime
+    result: Optional[float] = None
+    usual: Optional[float] = None
+
+
+class NewsReportSchema(BaseModel):
+    generated_at: datetime
+    bar_at: date
+    news_until: Optional[date] = None
+    years: int
+    live_from: date
+    records: list[PatternRecordSchema]
+    companies: list[CompanySignalSchema]
+    launches: list[LaunchSchema]
+    rise_talk_open: Optional[RiseTalkSchema] = None
+    talk: Optional[float] = None       # rate-cut (+) against rate-rise (-) headlines, -1 to 1
+    outlook: Optional[RateOutlookSchema] = None
+    calendar: list[CalendarEntrySchema]
+    day_sizes: dict[str, dict[str, DaySizeSchema]]
+    live: list[NewsCaseSchema]

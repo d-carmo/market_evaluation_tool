@@ -10,7 +10,7 @@ Living document: status and results are updated as each step lands.
 | 4 | Validate, calibrate, and gate on confidence | Done |
 | + | Third forecast horizon: 30 days | Done |
 | + | Separate crypto model and per-type config | Done, live |
-| + | News headline collector | Done; headlines shown on Top picks, not used for ranking |
+| + | News headline collector | Done; used by the News & events tab, not for ranking |
 | + | Stocks: rank against each other, Top picks tab | Done, live |
 | 5 | Repair the feedback loop | Done 2026-12-31; effect on accuracy not yet measured |
 | 6 | Fix the inputs (sentiment, SHIB) | SHIB prices fixed; sentiment history still missing |
@@ -448,6 +448,110 @@ used from the next day. Change in the picks' edge when added, 2022-2026, in poin
 (-0.14 to +0.16). No gain for heavily covered companies or with recent-only training either,
 so headlines are shown for background and do not affect the ranking.
 
+### What the news is about: wars, oil, tariffs, crypto (2026-12-31, offline only)
+866,000 headlines (Bloomberg, CNN, 2017-2026) sorted into topics by keywords fixed beforehand. A
+burst is a day far above the topic's previous 60 days. "After" means bought at the next session's open.
+
+| Burst | Same day | After |
+|---|---|---|
+| Iran, Hormuz, tankers (15) | Oil +2.2%, up 80% of the time | Nothing reliable at 3, 7 or 30 days |
+| All conflict news (29) | Oil +1.1% | +1.5% in 3 days, but only 3 of 36 other settings agreed |
+| Bad crypto news (11) | Median altcoin -4.9%, Bitcoin -1.8% | Nothing reliable |
+
+- **The move is real but immediate.** For the 15 oil bursts, +2.6% came before the market opened and
+  -0.3% between open and close. Of 114 topic, market and period checks afterwards, 7 stood out; about 6 would by luck.
+- **Topics as model inputs** (2019-2026) did not improve UP/DOWN: 11 of 12 comparisons were level or
+  worse; gold at 3 days gained +3.7 points (0.0 to +7.3) but only matched always UP.
+- **Usual ranges** held slightly less often after bursts: 76 to 79% of outcomes for markets against
+  79 to 83% on other days. After bursts of crypto news, about 69% for coins (21 bursts).
+- **Promising: large company moves with heavy coverage continue.** S&P 500 stocks that moved more than
+  twice their usual day against the market, with 3 or more headlines that day (663 cases), went on by
+  +0.44 points in 7 days against the average stock (+0.10 to +0.80). Without headlines: -0.04 (-0.16 to
+  +0.08). Above three times the usual day (about 22 a year): +1.18 (+0.62 to +1.76), positive in 9 of 10 years.
+  Mostly after earnings reports; before 0.10 cost. The three-times cut was chosen after seeing results
+  and many checks were made, so it needs new data before it counts as proven.
+
+### Every common headline word, and "buy the rumor, sell the news" (2026-12-31, offline only)
+- **Word scan:** 796 Bloomberg and 204 CNN words and phrases against 18 stock, sector, oil, gold and
+  bond funds, Bitcoin, Ether and the median altcoin. Links found in 2017-2021 had to return in 2022-2026.
+  Same day: 23 of 42 source-market pairs did. At 1, 3, 7 and 30 days: 3 of 168 (about 8 expected by luck).
+- **All words together**, refit yearly, 2020-2026: 0 of 56 later UP/DOWN tests reliably beat always
+  giving the more common answer.
+- **Company news** (S&P 500, against the average stock): good news +0.46% and bad news -0.81% the same
+  day; within 0.03 points of zero over the 7 days after the next open.
+- **Rumor and news, stocks:** no pattern. Deal rumors -0.05 (-0.27 to +0.18) and confirmed deals -0.02
+  (-0.25 to +0.22) at 7 days. Earnings beats after a strong run-up: -0.08 (-0.29 to +0.13).
+- **Rumor and news, crypto:** 21 known events, listed from memory. Prices rose 21% in the 30 days
+  before (usual 5%) and were lower 30 days after in 15 of 21 (usual about half; p 0.05 on falls, 0.13 on size).
+  The falls come from 9 market launches (futures, ETFs, the Coinbase listing): 8 of 9 lower after 7 days,
+  average -9.7%, and 8 of 9 after 30, -18.3%. The 8 upgrades and halvings: +5.9% and +6.6%.
+  Launches were split off after seeing results and some are weeks apart, so this is a lead, not proof.
+- Heavy Bitcoin coverage after a strong rise looked bullish, but the effect came mostly from 2017.
+
+### Fed decisions and Fed headlines (2026-12-31, offline only)
+264 scheduled meetings since 1994 (52 hikes, 32 cuts, 180 holds), 79 of them since 2017. Dates and changes from
+the Fed's website; changes before June 2003 from memory. Figures are points against a usual day or period of that
+year. "Later" is bought at the next open. Surprise = that day's move in 2-year Treasury futures.
+- **Surprise counts on the day, not after.** Since 2017 a softer Fed than expected went with higher gold (rank
+  correlation 0.67), long bonds (0.49), S&P 500 (0.31) and altcoins (0.29); Bitcoin 0.19 (-0.04 to +0.41).
+  None of the links with the next 3, 7 or 30 days stood out.
+- **The Fed-day rise faded:** S&P 500 +0.19 (+0.05 to +0.33) since 1994 but -0.01 (-0.25 to +0.24) since 2017.
+- **Cuts, "buy the rumor, sell the news":** 9 cuts since 2017: Nasdaq 100 +2.1 in the 10 days before, -1.4 (-2.6 to
+  -0.1) in the 7 days after; S&P 500 +1.1 and -0.9 (-1.7 to 0.0). All 32 cuts since 1994: S&P 500 +0.7 and -0.4 (-1.3 to
+  +0.4), same shape but within luck.
+- **Banks after hikes:** XLF the day after -1.0 (-1.6 to -0.5), down in 16 of 20 since 2017. In 1998-2016: -0.25 (-0.7 to
+  +0.1), down in 52% of 25. A lead, found among many checks.
+- **First hike or cut of a cycle** (13): no consistent direction over the next 30, 90 or 180 days.
+- **Headlines signal the decision:** the balance of rate-cut and rate-rise talk in the 7 days before has rank correlation 0.75
+  with the change. All 9 cuts followed mostly cut talk and 18 of 20 hikes strong rise talk; strong cut talk also came before 15 holds.
+  That talk had no reliable link with stocks or crypto afterwards.
+- Gold rose more in the 30 days after cut talk, but not once each year's average was removed (+0.06, p 0.33).
+
+### Economic data, rate rumors and the decision (2026-12-31, offline only)
+Inflation, unemployment and payrolls from the BLS (payrolls and unemployment as later revised), 3-month Treasury bill
+against the Fed's rate, and Fed headlines. Calls trained on earlier meetings only, tested on 183 meetings, 2004-2026.
+
+| Cut, hold or hike called right | 30 days before | 7 days before | 1 day before |
+|---|---|---|---|
+| Always "hold" | 69% | 69% | 69% |
+| Same as the last decision | 80% | 80% | 80% |
+| Inflation and jobs data | 61% | 57% | 57% |
+| Treasury bill market | 74% | 81% | 84% |
+
+- **The data matters but the market reads it better.** Before hikes, core inflation averaged 3.0% (cuts 2.6%), unemployment was
+  falling and payrolls grew 2.2% a year (cuts 0.0%). Where the simple data model and the bill market disagreed, the market was right
+  42 times and the model 18; trading the disagreement earned nothing reliable.
+- **Rate expectations move most on report days:** 2-year futures moved 1.2 usual days on jobs and inflation days (2017-2026, dates
+  found from headlines), 1.05 on Fed days, 0.8 otherwise. Bitcoin moved about 45% more than usual on inflation days, the S&P 500 18%.
+- Softer data lifted bonds and gold the same day (rank correlation 0.55 to 0.64). Stocks rose on softer inflation in 2021-2023 (0.49), weakly since
+  (0.20). Later moves at 3, 7 and 30 days: only 1 of 36 stood out, about 2 expected by luck.
+- **Buying the rumor:** from the day headlines leaned clearly one way (median 35 days early) to the day before the decision, against a
+  usual period: S&P 500 -0.5 (-2.4 to +1.1) on cut talk (29 meetings) and -0.4 (-1.5 to +0.7) on hike talk (39). Bonds, gold, banks and Bitcoin alike.
+- So the rise before cuts noted above cannot be picked in advance: only 9 of the 29 cut rumors ended in a cut.
+
+### Only the last five years, 2022-2026 (2026-12-31, offline only)
+**How much history to learn from.** Tested on 2022-2026, retrained yearly (stocks) or every six months (crypto). Share of UP/DOWN
+calls right, by years of history used:
+
+| | 2 years | 3 years | 5 years | All | Always the more common side |
+|---|---|---|---|---|---|
+| Stocks 3 / 7 / 30 days | 47.6 / 49.2 / 49.9 | 50.2 / 49.8 / 49.9 | 50.8 / 51.3 / 53.1 | 49.9 / 51.1 / 53.3 | 52.2 / 52.8 / 53.9 |
+| Crypto 3 / 7 / 30 days | 49.4 / 50.0 / 52.3 | 51.0 / 50.3 / 50.4 | 51.2 / 52.2 / 55.5 | 51.2 / 52.0 / 54.4 | 51.5 / 53.2 / 55.3 |
+
+- Five years did as well as all history (differences -0.2 to +1.1 points, all within luck). Two and three years were level or worse,
+  reliably so for stocks at 30 days (-3.4 and -3.3).
+- Using only the past share of rises, five years gave the best or equal-best probabilities of 3, 5 and all years in all six cases. At 30 days
+  for coins the likelier side was right 52.2% with five years and 49.7% with all. See the correction below for the app's own formula.
+
+**News results on 2022-2026 only**
+- Company moves above 3 times the usual day with 3+ headlines (108): +1.54 points in 7 days (+0.61 to +2.47), against +0.71 (+0.02 to +1.41) in
+  2017-2021 and -0.08 without headlines. The direction was right 62% of the time at 3 days, 55% at 7 and 56% at 30.
+- Crypto market launches: 4 of 4 lower after 3 and 7 days (average -12.1% at 7). The run-up before all 13 events has gone (median +0.6%).
+- Fed surprises: stronger same-day links (S&P 500 0.43, Bitcoin 0.41, gold 0.69), still nothing later. Banks the day after hikes (13): -1.1 (-1.7 to -0.4).
+- Hike talk: Nasdaq 100 -2.6 (-4.7 to -0.4) against usual from the first clear signal to the day before the meeting (19). New, one of 8 checks.
+- Word scan, found by mid-2024 and checked after: 8 of 168 later links, about 8 expected by luck. All-words models trained on 1.5 to 5 recent
+  years were no better than always giving the more common answer.
+
 ## Strategies compared with an index fund
 
 `strategies.py`, all by the same rules: chosen at month end from members and accounts known
@@ -582,6 +686,28 @@ for S&P 500 stocks since 2019 and the 13 listed coins with enough history since 
 For stocks this equals always saying "up", so it does not help to choose between them. For crypto it
 is a coin toss. Adding today's trend and the past week's move made no measurable difference.
 
+### News & events tab and five-year probabilities (2026-12-31, live)
+**Probabilities.** Coins now use five years of their own past instead of eleven, and both stocks and coins use the
+market's share of rises in 2022-2026 (stocks used 2017-2026). Replay of the app's own formula, 2022-2026, always from
+earlier data:
+
+| | Right, before / after | Average error (Brier), before / after |
+|---|---|---|
+| Coins 3 / 7 / 30 days | 50.2, 49.9, 50.8% / 50.4, 50.2, 50.7% | 0.2501, 0.2504, 0.2515 / 0.2500, 0.2501, 0.2504 |
+| Stocks 3 / 7 / 30 days | 52.8, 52.8, 54.0% / the same | 0.2494, 0.2498, 0.2509 / 0.2495, 0.2498, 0.2504 |
+
+So the percentages are more realistic at 30 days, but the direction is right no more often. The gain of 2.5 points
+at 30 days reported above came from a simpler formula and does not carry over.
+
+**The tab** (`news_signals.py`, `prediction/news_patterns.py`) recomputes each pattern's five-year record daily with
+the same code that finds new cases, and logs cases from 2026-12-31 on in `news_cases`. Corrections found while building it:
+- **Company news:** the whole effect comes from moves above 3 times the usual day (109 cases: +0.9 points at 3 days, +1.5
+  at 7, both ranges above zero; +1.8 at 30, -0.1 to +3.8). Moves of 2 to 3 times (235): 0.0 at 7 days (-0.5 to +0.7).
+  Only the larger ones are shown as signals.
+- **Hike talk and the Nasdaq 100** is not reliable: +1.7 points of lag (-1.2 to +4.7) against the year before each case.
+- **Treasury bills a month ahead** called 52% of the last 40 decisions right, no better than always "no change". Their
+  84% the day before a meeting is for 2004-2026.
+
 ## Known limits
 
 - The ticker list was chosen with hindsight, which flatters every backtest here.
@@ -613,3 +739,5 @@ is a coin toss. Adding today's trend and the past week's move made no measurable
   refresh ignored per-ticker indicator weights and did not save the indicator votes, and restarts
   postponed it. All forecasts refreshed.
 - 2026-12-31: crypto outlook shows trend and usual range instead of unproven directions; gate fixed.
+- 2026-12-31: news, rumors, Fed decisions and economic data tested against stocks and crypto; News & events tab
+  added with a live log; probabilities moved to five years.

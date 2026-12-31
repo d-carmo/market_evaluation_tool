@@ -148,6 +148,7 @@ market_evaluation_tool/
 │   ├── pooled.py               # PooledTrainer — one model per horizon for all tickers
 │   ├── strategies.py           # Momentum, quality/value, trend, valuation, market light
 │   ├── crypto_strategies.py    # Bitcoin and Ethereum: hold or follow the trend
+│   ├── news_patterns.py        # Company news, launches and Fed patterns, rate outlook
 │   ├── ranking.py              # Ranks stocks against each other; walk-forward track record
 │   ├── pooled_predictor.py     # PooledPredictor + confidence gate on BUY/SELL
 │   ├── trainer.py              # XGBoostTrainer; TRAINING_FEATURES list (19 cols)

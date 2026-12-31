@@ -18,7 +18,7 @@ from slowapi.errors import RateLimitExceeded
 
 from api import ticker_setup
 from api.limiter import limiter
-from api.routes import analysis, predictions, accuracy, strategies, suggestions, tickers
+from api.routes import analysis, predictions, accuracy, news, strategies, suggestions, tickers
 from config import AppConfig, load_config
 from storage.session import init_db, get_session
 from storage.repository import TickerRepository
@@ -300,6 +300,7 @@ def create_app() -> FastAPI:
     app.include_router(accuracy.router)
     app.include_router(suggestions.router)
     app.include_router(strategies.router)
+    app.include_router(news.router)
 
     @app.get("/health")
     async def health() -> dict:
