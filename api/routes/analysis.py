@@ -26,8 +26,10 @@ from data import fetch_all
 from data.cache import DataCache
 from features import build_features
 from analysis import analyze, get_ticker_weights
-from prediction import get_predictor
-from data.models import TickerReport
+from prediction import PredictorSet
+from prediction.labels import last_bar_date
+from prediction.pooled_predictor import apply_confidence_gate
+from data.models import PriceForecast, TickerReport
 from storage.repository import (
     PredictionRepository, SentimentRepository, TickerRepository, _detect_market_type,
 )
@@ -77,7 +79,7 @@ def _run_single(ticker: str, config: AppConfig, db: Session | None = None) -> Ti
         if ticker in rows:
             market_type = rows[ticker]
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
-    market_data = fetch_all({ticker: market_type}, config.historical_days, cache, 1)
+    market_data = fetch_all({ticker: market_type}, config.history, cache, 1)
     if ticker not in market_data:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"No market data available for {ticker!r}")
@@ -96,11 +98,9 @@ def _run_single(ticker: str, config: AppConfig, db: Session | None = None) -> Ti
 
     weights = get_ticker_weights(ticker, db, config.signal_weights) if db is not None else config.signal_weights
     score = analyze(enriched, weights, snapshot=snapshot)
-    predictor = get_predictor(config.predictor_method, Path(config.model_dir), db=db)
-    horizons = [config.forecast_short, config.forecast_long]
 
     try:
-        prediction = predictor.predict(enriched, score, horizons)
+        prediction = PredictorSet(config, db).predict(enriched, score)
     except Exception as exc:
         logger.error("Prediction failed for %s: %s", ticker, exc)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -109,9 +109,18 @@ def _run_single(ticker: str, config: AppConfig, db: Session | None = None) -> Ti
     return TickerReport(
         ticker=ticker,
         market_type=enriched.market_type,
-        score=score,
+        score=apply_confidence_gate(score, prediction),
         prediction=prediction,
         generated_at=datetime.now(timezone.utc),
+        bar_at=last_bar_date(enriched),
+    )
+
+
+def _forecast_schema(fc: PriceForecast) -> ForecastSchema:
+    return ForecastSchema(
+        horizon_days=fc.horizon_days, low=fc.low, mid=fc.mid, high=fc.high,
+        direction=fc.direction, confidence=fc.confidence, high_confidence=fc.high_confidence,
+        chance_up=fc.chance_up,
     )
 
 
@@ -131,22 +140,10 @@ def _report_to_schema(report: TickerReport, prediction_id: int | None = None) ->
         prediction=PredictionSchema(
             model=pred.model,
             current_price=pred.current_price,
-            short_forecast=ForecastSchema(
-                horizon_days=pred.short_forecast.horizon_days,
-                low=pred.short_forecast.low,
-                mid=pred.short_forecast.mid,
-                high=pred.short_forecast.high,
-                direction=pred.short_forecast.direction,
-                confidence=pred.short_forecast.confidence,
-            ),
-            long_forecast=ForecastSchema(
-                horizon_days=pred.long_forecast.horizon_days,
-                low=pred.long_forecast.low,
-                mid=pred.long_forecast.mid,
-                high=pred.long_forecast.high,
-                direction=pred.long_forecast.direction,
-                confidence=pred.long_forecast.confidence,
-            ),
+            short_forecast=_forecast_schema(pred.short_forecast),
+            long_forecast=_forecast_schema(pred.long_forecast),
+            extended_forecast=(
+                _forecast_schema(pred.extended_forecast) if pred.extended_forecast else None),
         ),
         prediction_id=prediction_id,
     )
@@ -198,7 +195,7 @@ def get_chart_data(
     ticker = _validate_ticker(ticker)
     market_type = _detect_market_type(ticker)
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
-    market_data = fetch_all({ticker: market_type}, config.historical_days, cache, 1)
+    market_data = fetch_all({ticker: market_type}, config.history, cache, 1)
     if ticker not in market_data:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"No market data available for {ticker!r}")

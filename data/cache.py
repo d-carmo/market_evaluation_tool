@@ -59,8 +59,8 @@ class DataCache:
             logger.warning("Cache read failed for %s: %s", ticker, exc)
             return None
 
-    def set(self, data: MarketData) -> None:
-        """Persist MarketData to Parquet + JSON sidecar."""
+    def set(self, data: MarketData, days: int = 0) -> None:
+        """Persist MarketData to Parquet + JSON sidecar. `days` is the depth requested."""
         try:
             data.df.to_parquet(self._parquet_path(data.ticker))
             meta = {
@@ -68,19 +68,22 @@ class DataCache:
                 "market_type": data.market_type,
                 "source": data.source,
                 "fetched_at": data.fetched_at.isoformat(),
+                "days": days,
             }
             self._meta_path(data.ticker).write_text(json.dumps(meta))
         except Exception as exc:
             logger.warning("Cache write failed for %s: %s", data.ticker, exc)
 
-    def is_valid(self, ticker: str) -> bool:
-        """True if cache entry exists and is within TTL."""
+    def is_valid(self, ticker: str, days: int = 0) -> bool:
+        """True if the entry exists, is within TTL and was fetched at least `days` deep."""
         meta_path = self._meta_path(ticker)
         parquet_path = self._parquet_path(ticker)
         if not (meta_path.exists() and parquet_path.exists()):
             return False
         try:
             meta = self._read_meta(ticker)
+            if meta.get("days", 0) < days:
+                return False
             fetched_at = datetime.fromisoformat(meta["fetched_at"])
             return datetime.now(timezone.utc) - fetched_at < self._ttl
         except Exception:

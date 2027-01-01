@@ -11,7 +11,9 @@ import numpy as np
 import pandas as pd
 
 from data.exceptions import MLError
-from data.models import AccuracyRecord, EnrichedData
+from data.models import EnrichedData
+from prediction.labels import bar_dates, forward_returns
+from prediction.validation import apply_temperature, fit_temperature, purged_holdout
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,11 @@ TRAINING_FEATURES: list[str] = [
     "bullish_ratio",
     "engagement_score",
 ]
+
+SENTIMENT_FEATURES = ("sentiment_score", "sentiment_velocity", "bullish_ratio", "engagement_score")
+
+_MAX_TREES = 200
+_MIN_TREES = 10
 
 # Label encoding
 _LABEL_MAP = {-1: 0, 0: 1, 1: 2}   # DOWN=0, FLAT=1, UP=2
@@ -85,14 +92,13 @@ def _add_derived(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _build_labels(close: pd.Series, horizon: int, threshold: float) -> pd.Series:
-    """Forward-looking direction labels. Last `horizon` rows are NaN."""
-    fwd_return = close.pct_change(horizon).shift(-horizon)
+    """Direction `horizon` calendar days ahead (-1/0/1). NaN where not yet known."""
+    fwd_return = forward_returns(close, horizon)
     labels = pd.Series(np.where(
-        fwd_return > threshold, 1,
-        np.where(fwd_return < -threshold, -1, 0)
-    ), index=close.index, dtype=int)
-    labels[fwd_return.isna()] = np.nan
-    return labels
+        fwd_return > threshold, 1.0,
+        np.where(fwd_return < -threshold, -1.0, 0.0)
+    ), index=close.index)
+    return labels.where(fwd_return.notna())
 
 
 class XGBoostTrainer:
@@ -122,20 +128,41 @@ class XGBoostTrainer:
         else:
             sw = None
 
-        model = xgb.XGBClassifier(
-            n_estimators=200,
-            max_depth=4,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            objective="multi:softprob",
-            num_class=3,
-            eval_metric="mlogloss",
-            random_state=42,
-            verbosity=0,
-        )
+        def new_model(n_estimators: int, **kwargs):
+            return xgb.XGBClassifier(
+                n_estimators=n_estimators,
+                max_depth=4,
+                learning_rate=0.05,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                objective="multi:softprob",
+                num_class=3,
+                eval_metric="mlogloss",
+                random_state=42,
+                verbosity=0,
+                **kwargs,
+            )
+
+        # Pick the tree count and calibrate on a recent holdout, then refit on everything.
+        n_trees, temperature = _MAX_TREES, 1.0
+        fit, hold = purged_holdout(self._dataset_dates(data), self.horizon)
+        if hold.any() and len(np.unique(y[fit])) == 3:
+            probe = new_model(_MAX_TREES, early_stopping_rounds=20)
+            probe.fit(X[fit], y[fit], sample_weight=None if sw is None else sw[fit],
+                      eval_set=[(X[hold], y[hold])], verbose=False)
+            n_trees = max(_MIN_TREES, probe.best_iteration + 1)
+            temperature = fit_temperature(probe.predict_proba(X[hold]), y[hold])
+
+        model = new_model(n_trees)
         model.fit(X, y, sample_weight=sw)
+        model.get_booster().set_attr(temperature=str(temperature))
         return model
+
+    @staticmethod
+    def calibrated_proba(model, features: np.ndarray) -> np.ndarray:
+        """Calibrated [DOWN, FLAT, UP] probabilities for one feature row."""
+        temperature = float(model.get_booster().attr("temperature") or 1.0)
+        return apply_temperature(model.predict_proba(features)[0], temperature)
 
     def save(self, model, ticker: str) -> Path:
         """Save model to {model_dir}/{ticker}_{horizon}d.json under a write lock.
@@ -195,63 +222,12 @@ class XGBoostTrainer:
             logger.warning("Training failed for %s h=%d: %s", data.ticker, self.horizon, exc)
             return False
 
-    def retrain_with_feedback(
-        self,
-        data: EnrichedData,
-        accuracy_records: list[AccuracyRecord],
-        wrong_weight: float = 1.5,
-    ) -> bool:
-        """Retrain with accuracy feedback: up-weight historically wrong predictions.
-
-        Rejects feedback if the overall correct rate is suspiciously low (< 20%),
-        which may indicate poisoned accuracy data.
-        """
-        X, y = self._build_dataset(data)
-        if X is None:
-            return False
-
-        df = self._prepare_df(data)
-        if df is None:
-            return False
-
-        sw = np.ones(len(y), dtype=float)
-
-        if accuracy_records:
-            # Sanity check: reject suspiciously low accuracy (possible data poisoning)
-            correct_rate = sum(1 for r in accuracy_records if r.direction_correct) / len(accuracy_records)
-            if correct_rate < 0.20:
-                logger.warning(
-                    "Accuracy feedback for %s has only %.1f%% correct — "
-                    "skipping retrain to avoid poisoning.",
-                    data.ticker, correct_rate * 100,
-                )
-                return False
-
-            dates = df.index.normalize()
-            for rec in accuracy_records:
-                if not rec.direction_correct:
-                    target = pd.Timestamp(rec.evaluated_at).normalize()
-                    # Align tz-awareness: df index is always UTC-aware; target may be naive
-                    if target.tzinfo is None and dates.tzinfo is not None:
-                        target = target.tz_localize("UTC")
-                    elif target.tzinfo is not None and dates.tzinfo is None:
-                        target = target.tz_localize(None)
-                    mask = (dates >= target - pd.Timedelta(days=3)) & (dates <= target)
-                    sw[mask[:len(sw)]] = wrong_weight
-
-        try:
-            model = self.train(data, sample_weights=sw)
-            self.save(model, data.ticker)
-            return True
-        except MLError as exc:
-            logger.warning("Feedback retrain failed: %s", exc)
-            return False
-
     def extract_features(self, data: EnrichedData) -> np.ndarray | None:
         """Extract the feature vector for the most recent row."""
         df = _add_derived(data.df)
         available = [c for c in TRAINING_FEATURES if c in df.columns]
-        if len(available) < len(TRAINING_FEATURES) * 0.8:
+        # Sentiment is optional and filled with 0.0 below, exactly as in training.
+        if any(c not in available for c in TRAINING_FEATURES if c not in SENTIMENT_FEATURES):
             return None
         row = df[available].dropna(how="all").iloc[-1:]
         if row.empty:
@@ -277,6 +253,11 @@ class XGBoostTrainer:
             return None
         return _add_derived(data.df)
 
+    def _dataset_dates(self, data: EnrichedData) -> pd.DatetimeIndex:
+        """Bar dates of the rows returned by _build_dataset, in the same order."""
+        labels = _build_labels(data.df["close"], self.horizon, self.threshold)
+        return bar_dates(labels.dropna().index)
+
     def _build_dataset(self, data: EnrichedData):
         df = self._prepare_df(data)
         if df is None:
@@ -294,7 +275,7 @@ class XGBoostTrainer:
         X = X_df.replace([np.inf, -np.inf], 0.0).values
         y = np.array([_LABEL_MAP[v] for v in y_raw])
 
-        if len(np.unique(y)) < 2:
+        if len(np.unique(y)) < 3:
             return None, None
 
         return X, y

@@ -1,5 +1,6 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 
 from data.cache import DataCache
 from data.exceptions import FetchError
@@ -21,12 +22,13 @@ _FETCHER_MAP = {
 
 def fetch_all(
     tickers: dict[str, MarketType],
-    days: int,
+    days: int | dict[str, int],
     cache: DataCache,
     max_workers: int = 8,
 ) -> dict[str, MarketData]:
     """Fetch all tickers concurrently (ThreadPoolExecutor).
 
+    `days` is one depth for all, or a depth per market type.
     Cache hits are returned without a network call.
 
     When BLOOMBERG_ENABLED=true and blpapi is installed, **both** Bloomberg
@@ -44,10 +46,13 @@ def fetch_all(
             "Dual-source mode: fetching from Bloomberg + yfinance for all tickers"
         )
 
+    def _depth(market_type: MarketType) -> int:
+        return days[market_type] if isinstance(days, dict) else days
+
     def _fetch_yfinance(ticker: str, market_type: MarketType) -> MarketData | None:
         try:
             fetcher = _FETCHER_MAP[market_type]()
-            data = fetcher.fetch(ticker, days)
+            data = fetcher.fetch(ticker, _depth(market_type))
             logger.debug("yfinance fetched %s (%d rows)", ticker, len(data.df))
             return data
         except FetchError as exc:
@@ -57,9 +62,9 @@ def fetch_all(
             logger.warning("yfinance unexpected error for %s: %s", ticker, exc)
             return None
 
-    def _fetch_bloomberg(ticker: str) -> MarketData | None:
+    def _fetch_bloomberg(ticker: str, market_type: MarketType) -> MarketData | None:
         try:
-            data = BloombergFetcher().fetch(ticker, days)
+            data = BloombergFetcher().fetch(ticker, _depth(market_type))
             logger.debug("Bloomberg fetched %s (%d rows)", ticker, len(data.df))
             return data
         except FetchError as exc:
@@ -67,26 +72,27 @@ def fetch_all(
             return None
 
     def _fetch_one(ticker: str, market_type: MarketType) -> tuple[str, MarketData | None]:
-        if cache.is_valid(ticker):
+        if cache.is_valid(ticker, _depth(market_type)):
             cached = cache.get(ticker)
             if cached is not None:
                 logger.info("Cache hit: %s", ticker)
-                return ticker, cached
+                # The entry may be deeper than asked for; callers get what they requested.
+                return ticker, replace(cached, df=cached.df.tail(_depth(market_type)))
 
         yf_data = _fetch_yfinance(ticker, market_type)
 
         if not _bbg_enabled:
             # Single-source mode: just use yfinance
             if yf_data is not None:
-                cache.set(yf_data)
+                cache.set(yf_data, _depth(market_type))
             return ticker, yf_data
 
         # Dual-source mode: fetch Bloomberg and merge with yfinance
-        bbg_data = _fetch_bloomberg(ticker)
+        bbg_data = _fetch_bloomberg(ticker, market_type)
 
         if bbg_data is not None and yf_data is not None:
             merged = merge_sources(primary=bbg_data, secondary=yf_data)
-            cache.set(merged)
+            cache.set(merged, _depth(market_type))
             logger.info(
                 "Fetched %s from bloomberg+yfinance (%d rows total)",
                 ticker, len(merged.df),
@@ -101,7 +107,7 @@ def fetch_all(
                 "%s: only %s data available (other source failed)",
                 ticker, source_used,
             )
-            cache.set(data)
+            cache.set(data, _depth(market_type))
         return ticker, data
 
     results: dict[str, MarketData] = {}

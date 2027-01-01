@@ -1,10 +1,12 @@
 """Accuracy evaluator: compares stored predictions against actual prices."""
 from __future__ import annotations
 
+import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import numpy as np
 import yfinance as yf
 from sqlalchemy.orm import Session
 
@@ -16,26 +18,38 @@ from storage.repository import AccuracyRepository, PredictionRepository
 logger = logging.getLogger(__name__)
 
 
-def _fetch_actual_price(ticker: str, target_date: datetime) -> float | None:
-    """Fetch closing price closest to target_date using yfinance."""
+def _fetch_history(ticker: str, start: date):
+    """Daily bars from `start` to now, adjusted for splits but not dividends."""
     try:
-        start = target_date - timedelta(days=5)
-        end = target_date + timedelta(days=2)
-        raw = yf.Ticker(ticker).history(
-            start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-        )
-        if raw is None or raw.empty:
-            return None
-        # Pick the row closest to target_date
-        raw.index = raw.index.tz_localize(None) if raw.index.tz else raw.index
-        diffs = abs(raw.index - target_date.replace(tzinfo=None))
-        closest = raw.iloc[diffs.argmin()]
-        col = "Close" if "Close" in closest.index else "close"
-        return float(closest[col])
+        return yf.Ticker(ticker).history(start=start.isoformat(), auto_adjust=False)
     except Exception as exc:
-        logger.warning("Failed to fetch actual price for %s at %s: %s", ticker, target_date, exc)
+        logger.warning("Failed to fetch prices for %s: %s", ticker, exc)
         return None
+
+
+def _outcome_price(bars, entry_day: date, target: date) -> float | None:
+    """First finished close on or after `target`, in the units of the entry price.
+
+    This is the training label rule. Splits after the entry date are undone, so a
+    prediction scored months later is judged as it would have been at the time.
+    Returns None while the bar does not exist yet; the caller retries later.
+    """
+    if bars is None or bars.empty:
+        return None
+    today = datetime.now(bars.index.tz or timezone.utc).date()
+    for stamp, close in bars["Close"].dropna().sort_index().items():
+        if target <= stamp.date() < today:
+            return float(close) * _split_factor(bars, entry_day)
+    return None
+
+
+def _split_factor(bars, after: date) -> float:
+    """Combined ratio of all splits after the given day (1.0 if none)."""
+    if "Stock Splits" not in bars.columns:
+        return 1.0
+    splits = bars["Stock Splits"]
+    later = [r for stamp, r in splits.items() if r > 0 and stamp.date() > after]
+    return float(np.prod(later)) if later else 1.0
 
 
 def _compute_direction(actual: float, entry: float, threshold: float = 0.005) -> str:
@@ -64,20 +78,34 @@ def check_and_evaluate(db: Session, config: AppConfig) -> list[AccuracyORM]:
 
     logger.info("Evaluating %d prediction(s)...", len(candidates))
 
+    first_day: dict[str, date] = {}
+    for rec in candidates:
+        day = (rec.bar_at or rec.generated_at).date()
+        first_day[rec.ticker] = min(day, first_day.get(rec.ticker, day))
+    histories: dict[str, object] = {}
+
     for rec in candidates:
         gen = rec.generated_at
         evaluated_horizons = {a.horizon_days for a in rec.accuracy_records}
+        votes = json.loads(rec.votes_json) if rec.votes_json else {}
 
         for horizon, pred_mid, pred_dir in [
             (rec.short_horizon, rec.short_mid, rec.short_direction),
             (rec.long_horizon, rec.long_mid, rec.long_direction),
+            (rec.extended_horizon, rec.extended_mid, rec.extended_direction),
         ]:
+            if horizon is None:
+                continue   # no extended forecast on this record
             elapsed = (now - gen).days
             if elapsed < horizon or horizon in evaluated_horizons:
                 continue
 
-            target_date = gen + timedelta(days=horizon)
-            actual_price = _fetch_actual_price(rec.ticker, target_date)
+            # Count from the bar the forecast was based on, as training labels do.
+            entry_day = (rec.bar_at or gen).date()
+            if rec.ticker not in histories:
+                histories[rec.ticker] = _fetch_history(rec.ticker, first_day[rec.ticker])
+            actual_price = _outcome_price(
+                histories[rec.ticker], entry_day, entry_day + timedelta(days=horizon))
             if actual_price is None:
                 continue
 
@@ -96,6 +124,8 @@ def check_and_evaluate(db: Session, config: AppConfig) -> list[AccuracyORM]:
                 predicted_mid=pred_mid,
                 price_error_pct=price_err,
                 model_used=rec.model_used,
+                **{f"{name}_direction": direction
+                   for name, direction in votes.get(str(horizon), {}).items()},
             )
             acc_repo.store(acc)
             created.append(acc)
@@ -107,11 +137,12 @@ def check_and_evaluate(db: Session, config: AppConfig) -> list[AccuracyORM]:
     # Trigger retraining if threshold met
     _maybe_retrain(db, config, created)
 
-    # Adjust per-ticker signal weights based on accumulated accuracy data
+    # Adjust per-ticker signal and blend weights based on accumulated accuracy data
     for ticker in {rec.ticker for rec in created}:
         try:
-            from accuracy.weight_optimizer import optimize_weights
-            optimize_weights(ticker, db, config.signal_weights)
+            from accuracy.weight_optimizer import update_blend_weights, update_signal_weights
+            update_signal_weights(ticker, db, config.signal_weights)
+            update_blend_weights(ticker, db)
         except Exception as exc:
             logger.warning("Weight optimization failed for %s: %s", ticker, exc)
 
@@ -120,6 +151,8 @@ def check_and_evaluate(db: Session, config: AppConfig) -> list[AccuracyORM]:
 
 def _maybe_retrain(db: Session, config: AppConfig, new_records: list[AccuracyORM]) -> None:
     """Trigger XGBoost retraining when enough new accuracy data exists."""
+    from storage.repository import TickerRepository, _detect_market_type
+    market_types = TickerRepository(db).get_all_active()
     from datetime import timezone
     from pathlib import Path
     from storage.repository import AccuracyRepository
@@ -132,6 +165,9 @@ def _maybe_retrain(db: Session, config: AppConfig, new_records: list[AccuracyORM
         if key in seen:
             continue
         seen.add(key)
+        market_type = market_types.get(rec.ticker) or _detect_market_type(rec.ticker)
+        if config.method_for(market_type) == "pooled":
+            continue   # shared models are retrained on a schedule by the analysis refresh
 
         model_path = Path(config.model_dir) / f"{rec.ticker.replace('=','_')}_{rec.horizon_days}d.json"
         since = datetime.fromtimestamp(model_path.stat().st_mtime) if model_path.exists() else datetime.min
@@ -148,13 +184,12 @@ def _retrain(ticker: str, horizon: int, db: Session, config: AppConfig) -> None:
     from data import fetch_all
     from features import build_features
     from prediction.trainer import XGBoostTrainer
-    from storage.repository import AccuracyRepository
 
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
     from storage.repository import TickerRepository
     active_tickers = TickerRepository(db).get_all_active()
     market_data = fetch_all({ticker: active_tickers.get(ticker, "stock")},
-                            config.historical_days, cache, 1)
+                            config.history, cache, 1)
 
     if ticker not in market_data:
         logger.warning("Cannot retrain %s: no data in cache", ticker)
@@ -166,24 +201,9 @@ def _retrain(ticker: str, horizon: int, db: Session, config: AppConfig) -> None:
         logger.warning("Feature engineering failed during retrain for %s: %s", ticker, exc)
         return
 
-    acc_repo = AccuracyRepository(db)
-    acc_records_orm = acc_repo.get_for_ticker(ticker, horizon=horizon, limit=200)
-
-    from data.models import AccuracyRecord
-    acc_domain = [
-        AccuracyRecord(
-            id=a.id, prediction_id=a.prediction_id, ticker=a.ticker,
-            horizon_days=a.horizon_days, evaluated_at=a.evaluated_at,
-            actual_price=a.actual_price, predicted_direction=a.predicted_direction,
-            actual_direction=a.actual_direction, direction_correct=a.direction_correct,
-            predicted_mid=a.predicted_mid, price_error_pct=a.price_error_pct,
-        )
-        for a in acc_records_orm
-    ]
-
     # XGBoost retrain
     trainer = XGBoostTrainer(Path(config.model_dir), horizon=horizon, label_threshold=config.ml_label_threshold)
-    trainer.retrain_with_feedback(enriched, acc_domain)
+    trainer.train_and_save(enriched)
 
     # LSTM retrain (silently skips if torch is not installed)
     try:
@@ -197,45 +217,6 @@ def _retrain(ticker: str, horizon: int, db: Session, config: AppConfig) -> None:
     try:
         from prediction.rf_trainer import RandomForestTrainer
         RandomForestTrainer(Path(config.model_dir), horizon=horizon,
-                            label_threshold=config.ml_label_threshold).retrain_with_feedback(
-            enriched, acc_domain
-        )
+                            label_threshold=config.ml_label_threshold).train_and_save(enriched)
     except Exception as exc:
         logger.debug("RF retrain skipped for %s h=%dd: %s", ticker, horizon, exc)
-
-    # Adjust ensemble blend weights based on per-model accuracy
-    try:
-        _update_blend_weights(ticker, horizon, db)
-    except Exception as exc:
-        logger.debug("Blend weight update failed for %s: %s", ticker, exc)
-
-
-def _update_blend_weights(ticker: str, horizon: int, db) -> None:
-    """Compute recent accuracy for XGB / LSTM / RF and adjust 3-way blend weights."""
-    from storage.orm_models import AccuracyORM, PredictionRecord
-    from accuracy.weight_optimizer import optimize_blend_weights, optimize_3way_blend_weights
-
-    def _model_acc(model_label: str) -> float | None:
-        rows = (
-            db.query(AccuracyORM)
-            .join(PredictionRecord, AccuracyORM.prediction_id == PredictionRecord.id)
-            .filter(
-                AccuracyORM.ticker == ticker,
-                AccuracyORM.horizon_days == horizon,
-                PredictionRecord.model_used == model_label,
-            )
-            .order_by(AccuracyORM.evaluated_at.desc())
-            .limit(50)
-            .all()
-        )
-        return (sum(1 for r in rows if r.direction_correct) / len(rows)) if len(rows) >= 10 else None
-
-    xgb_acc  = _model_acc("ml")
-    lstm_acc = _model_acc("lstm")
-    rf_acc   = _model_acc("rf")
-
-    # Use 3-way optimizer when RF data is available, else fall back to 2-way
-    if rf_acc is not None:
-        optimize_3way_blend_weights(ticker, db, xgb_acc, lstm_acc, rf_acc)
-    else:
-        optimize_blend_weights(ticker, db, xgb_acc, lstm_acc)

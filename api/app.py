@@ -1,9 +1,11 @@
 """FastAPI application factory with APScheduler background job."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import AsyncGenerator
@@ -14,8 +16,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
+from api import ticker_setup
 from api.limiter import limiter
-from api.routes import analysis, predictions, accuracy, tickers
+from api.routes import analysis, predictions, accuracy, news, strategies, suggestions, tickers
 from config import AppConfig, load_config
 from storage.session import init_db, get_session
 from storage.repository import TickerRepository
@@ -50,12 +53,13 @@ def _accuracy_job(config: AppConfig) -> None:
 
 def _analysis_refresh_job(config: AppConfig) -> None:
     """Background job: re-run the full analysis pipeline for all active tickers."""
-    from datetime import datetime, timezone
     from data import fetch_all
     from data.cache import DataCache
     from features import build_features_all
-    from analysis import analyze_all
-    from prediction import get_predictor
+    from analysis import analyze_all, get_ticker_weights
+    from prediction import PredictorSet
+    from prediction.labels import last_bar_date
+    from prediction.pooled_predictor import apply_confidence_gate
     from data.models import TickerReport
     from storage.repository import PredictionRepository
 
@@ -68,7 +72,7 @@ def _analysis_refresh_job(config: AppConfig) -> None:
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
 
     try:
-        market_data = fetch_all(tickers, config.historical_days, cache, config.max_fetch_workers)
+        market_data = fetch_all(tickers, config.history, cache, config.max_fetch_workers)
     except Exception as exc:
         logger.error("Analysis refresh: data fetch failed: %s", exc)
         return
@@ -79,27 +83,28 @@ def _analysis_refresh_job(config: AppConfig) -> None:
         logger.error("Analysis refresh: feature engineering failed: %s", exc)
         return
 
-    scores = analyze_all(enriched, config.signal_weights, max_workers=config.max_compute_workers)
-    horizons = [config.forecast_short, config.forecast_long]
-
     db = next(get_session())
     stored = 0
     try:
-        predictor = get_predictor(config.predictor_method, Path(config.model_dir), db=db)
+        weights = {t: get_ticker_weights(t, db, config.signal_weights) for t in enriched}
+        scores = analyze_all(enriched, weights, max_workers=config.max_compute_workers)
+        predictors = PredictorSet(config, db)
+        predictors.prepare(enriched)
         pred_repo = PredictionRepository(db)
         for ticker, score in scores.items():
             if ticker not in enriched:
                 continue
             try:
-                prediction = predictor.predict(enriched[ticker], score, horizons)
+                prediction = predictors.predict(enriched[ticker], score)
                 report = TickerReport(
                     ticker=ticker,
                     market_type=enriched[ticker].market_type,
-                    score=score,
+                    score=apply_confidence_gate(score, prediction),
                     prediction=prediction,
                     generated_at=datetime.now(timezone.utc),
+                    bar_at=last_bar_date(enriched[ticker]),
                 )
-                pred_repo.store(report)
+                pred_repo.store(report, json.dumps({s.name: s.value for s in score.signals}))
                 stored += 1
             except Exception as exc:
                 logger.warning("Analysis refresh: prediction failed for %s: %s", ticker, exc)
@@ -123,67 +128,65 @@ def _analysis_refresh_job(config: AppConfig) -> None:
         db2.close()
 
 
+def _analysts_job(config: AppConfig) -> None:
+    """Background job: save today's analyst forecasts, whose history cannot be fetched later."""
+    from data.analysts import save_analysts
+    from suggestions import load_universe
+    try:
+        added = save_analysts(sorted(load_universe()), Path(config.analysts_db))
+        logger.info("Analysts: added %d forecasts and %d rating changes",
+                    added["estimates"], added["ratings"])
+    except Exception as exc:
+        logger.error("Saving analyst forecasts failed: %s", exc)
+
+
+def _next_analysis(config: AppConfig) -> datetime:
+    """When the forecasts are due: soon after a start, unless they are still recent.
+
+    Without this the interval would begin again at every restart and might never pass.
+    """
+    from storage.repository import PredictionRepository
+    soon = datetime.now().astimezone() + timedelta(minutes=1)
+    active = _get_tickers(config)
+    db = next(get_session())
+    try:
+        made = {p.ticker: p.generated_at for p in PredictionRepository(db).get_all_latest()}
+    finally:
+        db.close()
+    if not active or not set(active) <= set(made):
+        return soon
+    oldest = min(made[t] for t in active).replace(tzinfo=timezone.utc)
+    return max(soon, oldest + timedelta(hours=config.analysis_refresh_hours))
+
+
 def _initial_train_job(config: AppConfig) -> None:
-    """Train any missing models on startup (runs once)."""
+    """Train any missing models on startup, then prepare tickers that were never tested."""
     from data import fetch_all
     from data.cache import DataCache
     from features import build_features
-    from prediction.trainer import XGBoostTrainer
-    from prediction.lstm_trainer import LSTMTrainer
-    from prediction.rf_trainer import RandomForestTrainer
 
     tickers = _get_tickers(config)
     if not tickers:
         return
-
     cache = DataCache(Path(".cache"), config.cache_ttl_hours)
     try:
-        market_data = fetch_all(tickers, config.historical_days, cache, config.max_fetch_workers)
-    except Exception as exc:
-        logger.warning("Startup training: data fetch failed: %s", exc)
+        market_data = fetch_all(tickers, config.history, cache, config.max_fetch_workers)
+        if config.pooled_groups:
+            ticker_setup.train_shared(config, cache)
+        for ticker, market_type in tickers.items():
+            if ticker not in market_data or config.method_for(market_type) == "pooled":
+                continue
+            try:
+                enriched = build_features(market_data[ticker])
+            except Exception as exc:
+                logger.warning("Startup training: features failed for %s: %s", ticker, exc)
+                continue
+            ticker_setup.train_own(config, ticker, enriched)
+    except ticker_setup._Stopped:
         return
-
-    for ticker in tickers:
-        if ticker not in market_data:
-            continue
-        try:
-            enriched = build_features(market_data[ticker])
-        except Exception as exc:
-            logger.warning("Startup training: features failed for %s: %s", ticker, exc)
-            continue
-        for horizon in (config.forecast_short, config.forecast_long):
-            from prediction.trainer import _safe_ticker_slug
-            model_path = Path(config.model_dir) / f"{_safe_ticker_slug(ticker)}_{horizon}d.json"
-            if not model_path.exists():
-                trainer = XGBoostTrainer(
-                    Path(config.model_dir),
-                    horizon=horizon,
-                    label_threshold=config.ml_label_threshold,
-                )
-                success = trainer.train_and_save(enriched)
-                logger.info("Startup train %s h=%dd: %s", ticker, horizon, "ok" if success else "failed")
-            rf_model_path = Path(config.model_dir) / f"{_safe_ticker_slug(ticker)}_{horizon}d_rf.joblib"
-            if not rf_model_path.exists():
-                try:
-                    rf_success = RandomForestTrainer(
-                        Path(config.model_dir),
-                        horizon=horizon,
-                        label_threshold=config.ml_label_threshold,
-                    ).train_and_save(enriched)
-                    logger.info("Startup RF train %s h=%dd: %s", ticker, horizon, "ok" if rf_success else "failed")
-                except Exception as exc:
-                    logger.warning("Startup RF train failed for %s h=%dd: %s", ticker, horizon, exc)
-            lstm_model_path = Path(config.model_dir) / f"{_safe_ticker_slug(ticker)}_{horizon}d_lstm.pt"
-            if not lstm_model_path.exists():
-                try:
-                    lstm_success = LSTMTrainer(
-                        Path(config.model_dir),
-                        horizon=horizon,
-                        label_threshold=config.ml_label_threshold,
-                    ).train_and_save(enriched)
-                    logger.info("Startup LSTM train %s h=%dd: %s", ticker, horizon, "ok" if lstm_success else "failed")
-                except Exception as exc:
-                    logger.warning("Startup LSTM train failed for %s h=%dd: %s", ticker, horizon, exc)
+    except Exception as exc:
+        logger.warning("Startup training failed: %s", exc)
+    ticker_setup.start_unfinished(config)
 
 
 @asynccontextmanager
@@ -225,6 +228,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         partial(_analysis_refresh_job, config),
         trigger="interval",
         hours=config.analysis_refresh_hours,
+        next_run_time=_next_analysis(config),
         id="analysis_refresh",
         replace_existing=True,
         max_instances=1,
@@ -235,6 +239,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         trigger="date",
         id="initial_train",
     )
+    _scheduler.add_job(
+        partial(suggestions.run_update, config),      # picks and their reasons follow every price refresh
+        trigger="interval",
+        hours=config.analysis_refresh_hours,
+        next_run_time=datetime.now() + timedelta(minutes=5),   # after startup training
+        id="suggestions",
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
+    _scheduler.add_job(
+        partial(_analysts_job, config),
+        trigger="interval",
+        hours=24,
+        next_run_time=datetime.now() + timedelta(minutes=15),   # skips tickers saved today
+        id="analysts",
+        max_instances=1,
+        misfire_grace_time=3600,
+    )
     _scheduler.start()
     logger.info(
         "Scheduler started (analysis refresh every %dh, accuracy check every %dh)",
@@ -244,6 +266,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     yield
 
+    ticker_setup.shutdown()
     _scheduler.shutdown(wait=False)
     logger.info("Scheduler stopped")
 
@@ -275,6 +298,9 @@ def create_app() -> FastAPI:
     app.include_router(analysis.router)
     app.include_router(predictions.router)
     app.include_router(accuracy.router)
+    app.include_router(suggestions.router)
+    app.include_router(strategies.router)
+    app.include_router(news.router)
 
     @app.get("/health")
     async def health() -> dict:

@@ -36,6 +36,9 @@ class APIClient:
     def add_ticker(self, symbol: str, market_type: str | None = None) -> dict:
         return self._post("/tickers/", json={"symbol": symbol, "market_type": market_type})
 
+    def ticker_setups(self) -> list[dict]:
+        return self._get("/tickers/setup")
+
     def remove_ticker(self, symbol: str) -> None:
         with httpx.Client(timeout=_TIMEOUT, verify=True) as client:
             r = client.delete(f"{self.base}/tickers/{symbol}", headers=self._headers)
@@ -59,6 +62,23 @@ class APIClient:
 
     def get_history(self, ticker: str, limit: int = 50) -> list[dict]:
         return self._get(f"/predictions/{ticker}/history", limit=limit)
+
+    # --- Suggestions ---
+
+    def suggestions(self) -> list[dict]:
+        return self._get("/suggestions/")
+
+    def trade_blocks(self) -> list[dict]:
+        return self._get("/suggestions/blocks")
+
+    def news(self) -> dict | None:
+        return self._get("/news/")
+
+    def strategies(self) -> dict | None:
+        return self._get("/strategies/")
+
+    def refresh_suggestions(self) -> dict:
+        return self._post("/suggestions/refresh")
 
     # --- Accuracy ---
 

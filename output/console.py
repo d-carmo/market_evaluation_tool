@@ -83,7 +83,7 @@ def render_ticker_report(report: TickerReport) -> None:
     fc_table.add_column("Direction", justify="center", width=12)
     fc_table.add_column("Confidence", justify="right", width=12)
 
-    for fc in (pred.short_forecast, pred.long_forecast):
+    for fc in pred.forecasts:
         sym = _DIRECTION_SYMBOL[fc.direction]
         dir_style = {"UP": "green", "DOWN": "red", "FLAT": "yellow"}[fc.direction]
         fc_table.add_row(

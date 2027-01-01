@@ -1,8 +1,9 @@
 """Pydantic response/request schemas for the FastAPI service."""
 from __future__ import annotations
 
+import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator
@@ -31,6 +32,8 @@ class ForecastSchema(BaseModel):
     high: float
     direction: str
     confidence: float
+    high_confidence: Optional[bool] = None
+    chance_up: Optional[float] = None
 
 
 class ScoreSchema(BaseModel):
@@ -45,6 +48,7 @@ class PredictionSchema(BaseModel):
     current_price: float
     short_forecast: ForecastSchema
     long_forecast: ForecastSchema
+    extended_forecast: Optional[ForecastSchema] = None
 
 
 # ---------------------------------------------------------------------------
@@ -106,13 +110,26 @@ class StoredPredictionSchema(BaseModel):
     model_used: str
     current_price: float
     short_horizon: int
+    short_low: float
     short_mid: float
+    short_high: float
     short_direction: str
     short_confidence: float
     long_horizon: int
+    long_low: float
     long_mid: float
+    long_high: float
     long_direction: str
     long_confidence: float
+    extended_horizon: Optional[int] = None
+    extended_low: Optional[float] = None
+    extended_mid: Optional[float] = None
+    extended_high: Optional[float] = None
+    extended_direction: Optional[str] = None
+    extended_confidence: Optional[float] = None
+    short_chance_up: Optional[float] = None
+    long_chance_up: Optional[float] = None
+    extended_chance_up: Optional[float] = None
     composite_score: float
     action: str
 
@@ -149,6 +166,7 @@ class AccuracySummarySchema(BaseModel):
     n_evaluated: int
     n_correct: Optional[int] = None
     direction_accuracy_pct: float
+    always_up_accuracy_pct: Optional[float] = None   # baseline on the same outcomes
     mean_price_error_pct: float
 
 
@@ -197,3 +215,395 @@ class WeightsResetResponse(BaseModel):
     ticker: str
     reset: bool
     message: str
+
+
+# ---------------------------------------------------------------------------
+# Suggestions (returns are fractions per holding period)
+# ---------------------------------------------------------------------------
+
+class HeadlineSchema(BaseModel):
+    published: str
+    source: str
+    headline: str
+    url: str
+
+
+class ReasonSchema(BaseModel):
+    factor: str
+    text: str
+    share: float                        # part of all effects in the same direction
+
+
+class ReasonsSchema(BaseModel):
+    for_: list[ReasonSchema] = Field(default=[], alias="for")
+    against: list[ReasonSchema] = []
+
+    model_config = {"populate_by_name": True}
+
+
+class SuggestionSchema(BaseModel):
+    ticker: str
+    rank: int
+    is_pick: bool
+    in_watchlist: bool
+    price: float
+    typical_move: Optional[float] = None
+    momentum_6m: Optional[float] = None
+    earnings_surprise: Optional[float] = None
+    earnings_in_days: Optional[float] = None
+    headlines: list[HeadlineSchema] = []
+    reasons: Optional[ReasonsSchema] = None     # why the model ranks it here
+    previous_rank: Optional[int] = None         # None if it was not listed before
+
+    @field_validator("reasons", mode="before")
+    @classmethod
+    def _parse_reasons(cls, value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    model_config = {"from_attributes": True}
+
+
+class TrackRecordSchema(BaseModel):
+    test_from: str
+    n_dates: int
+    n_stocks: int
+    picks_return: float
+    index_return: float                 # S&P 500 index fund, same days
+    edge: float                         # lead over the index fund
+    edge_low: float
+    edge_high: float
+    fair_edge: float                    # lead over equally volatile stocks
+    fair_low: float
+    fair_high: float
+    picks_up: float
+    average_up: float
+    bad_period: float
+    years_ahead: int
+    years: int
+    verdict: str
+    cost: float
+
+
+class LiveRecordSchema(BaseModel):
+    n: int
+    picks_return: Optional[float] = None
+    index_return: Optional[float] = None
+    picks_up: Optional[float] = None
+
+
+class SuggestionSetSchema(BaseModel):
+    horizon_days: int
+    bar_at: datetime
+    generated_at: datetime
+    n_ranked: int
+    tested: TrackRecordSchema
+    live: LiveRecordSchema
+    compared_with: Optional[datetime] = None    # price date of the ranking before this one
+    dropped: list[str] = []                     # picks then, but not now
+    news_until: Optional[date] = None   # newest collected headline
+    suggestions: list[SuggestionSchema]
+
+
+class BlockStockSchema(BaseModel):
+    ticker: str
+    name: str
+    sector: str
+    rank: int
+    price: float
+    weight: float                          # share of the money, less for stocks that move more
+    typical_move: Optional[float] = None
+    momentum_6m: Optional[float] = None
+    earnings_in_days: Optional[float] = None
+    reasons: Optional[ReasonsSchema] = None
+
+
+class BlockTestSchema(TrackRecordSchema):
+    chance_profit: float
+    chance_profit_index: float
+    chance_beat: float
+
+
+class TradeBlockSchema(BaseModel):
+    """Stocks to buy together. Outcomes are after costs, returns as fractions."""
+
+    name: str
+    per_sector: Optional[int] = None    # most stocks from one sector
+    horizon_days: int
+    bar_at: datetime                    # buy at the next market open
+    generated_at: datetime
+    sell_on: date                       # or the next trading day
+    recommended: bool
+    outcome_low: float                  # 1 in 10 did worse
+    outcome_average: float
+    outcome_high: float                 # 1 in 10 did better
+    tested: BlockTestSchema
+    live: LiveRecordSchema
+    stocks: list[BlockStockSchema]
+
+
+# ---------------------------------------------------------------------------
+# Strategies (returns are fractions; leads are [mean, low, high] per year)
+# ---------------------------------------------------------------------------
+
+class StrategyResultSchema(BaseModel):
+    since: date
+    months: int
+    growth: float                      # per year
+    worst_drop: float
+    worst_year: Optional[float] = None
+    months_up: float
+    years_ahead: int                   # full years ahead of the index
+    years: int
+    lead_index: list[float]
+    lead_average: Optional[list[float]] = None
+
+
+class StrategySchema(BaseModel):
+    name: str
+    recent: StrategyResultSchema       # the same months for every strategy
+    longest: StrategyResultSchema
+
+
+class FundSchema(StrategyResultSchema):
+    ticker: str
+    strategy: str
+
+
+class ValuationTestSchema(StrategyResultSchema):
+    valuation: str
+
+
+class LightStateSchema(BaseModel):
+    light: str
+    share: float
+    next_month: float
+    chance_up: float
+    bad_month: float
+    block_weeks: int
+    block_lead: Optional[float] = None
+    block_range: Optional[list[float]] = None
+
+
+class LightSchema(BaseModel):
+    now: str
+    since: date                        # last day with another colour
+    index_vs_average: float
+    vix: float
+    tested_from: date
+    states: list[LightStateSchema]
+
+
+class CompanySchema(BaseModel):
+    ticker: str
+    name: str
+    sector: str
+    in_watchlist: bool
+    in_index: bool
+    price: float
+    valuation: str
+    price_vs_peers: Optional[float] = None
+    price_vs_history: Optional[float] = None
+    pe: Optional[float] = None
+    pe_sector: Optional[float] = None
+    quality_rank: Optional[float] = None
+    momentum_rank: Optional[float] = None
+    momentum: Optional[float] = None
+    above_trend: Optional[bool] = None
+
+
+class CryptoStrategySchema(BaseModel):
+    name: str
+    recent: StrategyResultSchema
+
+
+class CryptoStateSchema(BaseModel):
+    above: bool                        # Bitcoin above its 200-day average
+    share: float
+    typical_month: float
+    chance_up: float
+    bad_month: float
+
+
+class CryptoStageSchema(BaseModel):
+    halving: int
+    next_180_days: float
+
+
+class CryptoShareSchema(BaseModel):
+    strategy: str
+    share: float
+    growth: float
+    worst_drop: float
+    worst_year: Optional[float] = None
+
+
+class RangeSchema(BaseModel):
+    days: int
+    low: float       # 4 in 5 moves end between low and high
+    high: float
+
+
+class CoinSchema(BaseModel):
+    ticker: str
+    price: float
+    month: Optional[float] = None
+    year: Optional[float] = None
+    vs_average: Optional[float] = None
+    from_peak: float
+    worst_drop: float
+    moves_with_bitcoin: Optional[float] = None
+    ranges: Optional[list[RangeSchema]] = None
+
+
+class CryptoReportSchema(BaseModel):
+    strategies: list[CryptoStrategySchema]
+    above_average: bool
+    bitcoin_vs_average: float
+    bitcoin_from_peak: float
+    shock_on: Optional[date] = None    # a recent Bitcoin crash day
+    days_since_halving: int
+    same_stage: list[CryptoStageSchema]
+    states: list[CryptoStateSchema]
+    shares: list[CryptoShareSchema]
+    coins: list[CoinSchema]
+    holdings: dict[str, list[str]]
+
+
+class ShortlistSchema(BaseModel):
+    tickers: list[str]
+    tested: StrategyResultSchema
+
+
+class OddsSchema(BaseModel):
+    n: int
+    gain: float                        # share of periods with a gain, after costs
+    beat: float                        # share of periods ahead of the index fund
+    same: float                        # share equal to it, because the option held the fund
+    beat_low: float
+    beat_high: float
+    average: float
+    lead: float                        # average, minus the index fund's
+    lead_low: float                    # lower end of the lead's 95% range
+    bad: float                         # worst 1 in 20
+
+
+class OptionOddsSchema(BaseModel):
+    days: int
+    name: str
+    years: int                         # length of `recent`: crypto changes faster than stocks
+    in_cash: bool                      # its rule says to stay out today
+    proven: bool                       # its lead over the index fund is beyond luck
+    recent: OddsSchema                 # last `years` years
+    longest: OddsSchema                # since 2017; crypto: last five years
+
+
+class StrategyReportSchema(BaseModel):
+    generated_at: datetime
+    bar_at: date
+    strategies: list[StrategySchema]
+    funds: list[FundSchema]
+    monthly: dict[str, list[str | float | None]]
+    light: LightSchema
+    valuation_test: list[ValuationTestSchema]
+    companies: list[CompanySchema]
+    holdings: dict[str, list[str]]
+    shortlists: dict[str, ShortlistSchema] = {}
+    odds: list[OptionOddsSchema] = []
+    crypto: Optional[CryptoReportSchema] = None
+    paper: dict[str, str | list[str | float | None] | None]
+
+
+# ── News & events ─────────────────────────────────────────────────────────────
+
+class PatternRecordSchema(BaseModel):
+    pattern: str
+    days: int                          # 0 = until the next Fed meeting
+    n: int
+    lead: Optional[float] = None       # against usual, in the expected direction
+    low: Optional[float] = None        # 95% range; None with cases in fewer than 5 months
+    high: Optional[float] = None
+    right: Optional[float] = None      # share that went the expected way
+    result: Optional[float] = None     # what the price did, on average
+
+
+class NewsLinkSchema(BaseModel):
+    headline: str
+    url: str
+
+
+class CompanySignalSchema(BaseModel):
+    ticker: str
+    name: str
+    in_watchlist: bool
+    event_on: date
+    direction: int
+    move: float
+    size: float                        # in usual daily moves
+    headlines: int
+    since_open: Optional[float] = None
+    watch_until: date
+    links: list[NewsLinkSchema]
+
+
+class LaunchSchema(BaseModel):
+    date: date
+    name: str
+    ticker: str
+
+
+class RiseTalkSchema(BaseModel):
+    since: date
+    meeting: date
+
+
+class RateOutlookSchema(BaseModel):
+    meeting: date
+    days_left: int
+    call: str                          # cut, hold or rise
+    rate: float
+    bills: float
+    n: int
+    right: float
+    hold_share: float
+    call_n: int
+    call_right: Optional[float] = None
+
+
+class CalendarEntrySchema(BaseModel):
+    date: date
+    kind: str
+    name: Optional[str] = None
+
+
+class DaySizeSchema(BaseModel):
+    n: int
+    ratio: float                       # 1.2 = moves are 20% bigger than on other days
+
+
+class NewsCaseSchema(BaseModel):
+    pattern: str
+    ticker: str
+    event_on: datetime
+    days: int
+    direction: int
+    detail: str
+    seen_at: datetime
+    result: Optional[float] = None
+    usual: Optional[float] = None
+
+
+class NewsReportSchema(BaseModel):
+    generated_at: datetime
+    bar_at: date
+    news_until: Optional[date] = None
+    years: int
+    live_from: date
+    records: list[PatternRecordSchema]
+    companies: list[CompanySignalSchema]
+    launches: list[LaunchSchema]
+    rise_talk_open: Optional[RiseTalkSchema] = None
+    talk: Optional[float] = None       # rate-cut (+) against rate-rise (-) headlines, -1 to 1
+    outlook: Optional[RateOutlookSchema] = None
+    calendar: list[CalendarEntrySchema]
+    day_sizes: dict[str, dict[str, DaySizeSchema]]
+    live: list[NewsCaseSchema]

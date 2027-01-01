@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, relationship
 
 # Explicit lengths on all String columns so the schema is compatible with
@@ -44,12 +44,27 @@ class PredictionRecord(Base):
     long_high        = Column(Float, nullable=False)
     long_direction   = Column(String(10), nullable=False)
     long_confidence  = Column(Float, nullable=False)
+    # Extended forecast (NULL when disabled, untrained, or stored before it existed)
+    extended_horizon    = Column(Integer, nullable=True)
+    extended_low        = Column(Float, nullable=True)
+    extended_mid        = Column(Float, nullable=True)
+    extended_high       = Column(Float, nullable=True)
+    extended_direction  = Column(String(10), nullable=True)
+    extended_confidence = Column(Float, nullable=True)
+    # Tested chance of a higher price (NULL when stored before it existed)
+    short_chance_up     = Column(Float, nullable=True)
+    long_chance_up      = Column(Float, nullable=True)
+    extended_chance_up  = Column(Float, nullable=True)
     # Score snapshot
     composite_score  = Column(Float, nullable=False)
     action           = Column(String(20), nullable=False)
     score_confidence = Column(Float, nullable=False)
     # JSON snapshot of signal votes at prediction time: {"rsi": 1, "macd_cross": -1, ...}
     signals_json     = Column(Text, nullable=True)
+    # What each blended model said, by horizon: {"3": {"xgb": "UP", "lstm": "FLAT"}, ...}
+    votes_json       = Column(Text, nullable=True)
+    # Date of the last price bar used; horizons are counted from here
+    bar_at           = Column(DateTime, nullable=True)
 
     accuracy_records = relationship("AccuracyORM", back_populates="prediction", cascade="all, delete-orphan")
 
@@ -74,7 +89,7 @@ class AccuracyORM(Base):
     price_error_pct     = Column(Float, nullable=False)
     # Model that generated this prediction (populated for all new records)
     model_used          = Column(String(20), nullable=True)
-    # Per-component directions from simulation (NULL for live predictions)
+    # What each blended model said on its own (NULL for single-model predictions)
     xgb_direction       = Column(String(10), nullable=True)
     lstm_direction      = Column(String(10), nullable=True)
     rf_direction        = Column(String(10), nullable=True)
@@ -105,6 +120,65 @@ class TickerWeightsORM(Base):
     rf_blend     = Column(Float, nullable=False, default=0.25)
     update_count = Column(Integer, nullable=False, default=0)
     updated_at   = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class SuggestionORM(Base):
+    """One stock in one ranking run, later completed with what it earned."""
+    __tablename__ = "suggestions"
+
+    id                = Column(Integer, primary_key=True, autoincrement=True)
+    generated_at      = Column(DateTime, nullable=False)
+    bar_at            = Column(DateTime, nullable=False)     # price date the ranking used
+    horizon_days      = Column(Integer, nullable=False)
+    ticker            = Column(String(20), nullable=False)
+    rank              = Column(Integer, nullable=False)      # 1 = best
+    n_ranked          = Column(Integer, nullable=False)
+    is_pick           = Column(Boolean, nullable=False)
+    in_watchlist      = Column(Boolean, nullable=False)
+    blocks            = Column(String(50), nullable=True)    # trade blocks it is in, comma-separated
+    price             = Column(Float, nullable=False)
+    typical_move      = Column(Float, nullable=True)         # one standard deviation, fraction
+    momentum_6m       = Column(Float, nullable=True)
+    earnings_surprise = Column(Float, nullable=True)         # percent
+    earnings_in_days  = Column(Float, nullable=True)
+    reasons           = Column(Text, nullable=True)          # JSON: what moved its rank up and down
+    actual_return     = Column(Float, nullable=True)         # NULL until the horizon has passed
+    average_return    = Column(Float, nullable=True)         # all ranked stocks, same period
+    index_return      = Column(Float, nullable=True)         # S&P 500 index fund, same period
+
+    __table_args__ = (
+        Index("ix_suggestion_horizon_bar", "horizon_days", "bar_at"),
+    )
+
+
+class PaperHoldingORM(Base):
+    """One ticker a strategy's paper portfolio switched to on a date."""
+    __tablename__ = "paper_holdings"
+
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    strategy  = Column(String(20), nullable=False, index=True)
+    formed_at = Column(DateTime, nullable=False)    # price date used; bought at the next open
+    ticker    = Column(String(20), nullable=False)
+
+
+class NewsCaseORM(Base):
+    """One case of a news pattern seen after its rules were fixed, later completed with its result."""
+    __tablename__ = "news_cases"
+
+    id        = Column(Integer, primary_key=True, autoincrement=True)
+    pattern   = Column(String(20), nullable=False)
+    ticker    = Column(String(20), nullable=False)
+    event_on  = Column(DateTime, nullable=False)
+    days      = Column(Integer, nullable=False)       # holding period in days
+    direction = Column(Integer, nullable=False)       # 1 = expected to rise, -1 = to fall
+    detail    = Column(String(200), nullable=False)
+    seen_at   = Column(DateTime, nullable=False)      # when the app first recorded it
+    result    = Column(Float, nullable=True)          # NULL until the period has passed
+    usual     = Column(Float, nullable=True)          # what was usual over the same period
+
+    __table_args__ = (
+        UniqueConstraint("pattern", "ticker", "event_on", "days", name="uq_news_case"),
+    )
 
 
 class SentimentSnapshotORM(Base):

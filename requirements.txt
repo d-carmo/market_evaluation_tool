@@ -5,6 +5,7 @@ pandas>=2.2.0
 pandas-ta>=0.3.14b
 numpy>=1.26.0
 scipy>=1.13.0
+lxml>=5.0.0                   # earnings dates via yfinance
 python-dotenv>=1.0.0
 rich>=13.7.0
 pytest>=8.0.0

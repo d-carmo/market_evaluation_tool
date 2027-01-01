@@ -22,8 +22,13 @@ class AbstractPredictor(ABC):
 
         Returns:
             PredictionResult with short_forecast (horizons[0]) and
-            long_forecast (horizons[1]).
+            long_forecast (horizons[1]), plus extended_forecast (horizons[2]) if given.
 
         Raises:
             PredictionError on insufficient data or missing columns.
         """
+
+
+def round_price(value: float) -> float:
+    """4 decimals, or 6 significant digits below 1 so tiny prices (SHIB) survive."""
+    return round(value, 4) if abs(value) >= 1 else float(f"{value:.6g}")

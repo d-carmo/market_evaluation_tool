@@ -72,3 +72,10 @@ def test_cache_invalidate_all(tmp_path):
     cache.invalidate()
     assert cache.is_valid("AAPL") is False
     assert cache.is_valid("MSFT") is False
+
+
+def test_shallow_entry_is_not_used_for_a_deeper_request(tmp_path):
+    cache = DataCache(tmp_path, ttl_hours=6)
+    cache.set(_make_market_data("BTC-USD"), days=1825)
+    assert cache.is_valid("BTC-USD", days=365)
+    assert not cache.is_valid("BTC-USD", days=4000)

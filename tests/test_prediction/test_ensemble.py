@@ -14,20 +14,22 @@ class TestEnsemblePredictorBlends:
     def test_defaults_when_no_db(self, tmp_path):
         from prediction.ensemble_predictor import (
             EnsemblePredictor,
-            _DEFAULT_XGB_BLEND,
-            _DEFAULT_LSTM_BLEND,
+            _DEFAULT_XGB_BLEND_2WAY,
+            _DEFAULT_LSTM_BLEND_2WAY,
         )
         pred = EnsemblePredictor(model_dir=tmp_path)
-        xgb, lstm = pred._get_blends("AAPL")
-        assert xgb == _DEFAULT_XGB_BLEND
-        assert lstm == _DEFAULT_LSTM_BLEND
+        xgb, lstm, rf = pred._get_blends("AAPL")
+        assert xgb == _DEFAULT_XGB_BLEND_2WAY
+        assert lstm == _DEFAULT_LSTM_BLEND_2WAY
+        assert rf == 0.0
 
     def test_reads_blends_from_db(self, tmp_path):
         from prediction.ensemble_predictor import EnsemblePredictor
 
         fake_row = MagicMock()
-        fake_row.xgb_blend = 0.7
+        fake_row.xgb_blend = 0.5
         fake_row.lstm_blend = 0.3
+        fake_row.rf_blend = 0.2
 
         fake_repo = MagicMock()
         fake_repo.get.return_value = fake_row
@@ -37,16 +39,17 @@ class TestEnsemblePredictorBlends:
 
         with patch("storage.repository.TickerWeightsRepository",
                    return_value=fake_repo):
-            xgb, lstm = pred._get_blends("AAPL")
+            xgb, lstm, rf = pred._get_blends("AAPL")
 
-        assert xgb == pytest.approx(0.7)
+        assert xgb == pytest.approx(0.5)
         assert lstm == pytest.approx(0.3)
+        assert rf == pytest.approx(0.2)
 
     def test_falls_back_to_defaults_when_db_row_missing(self, tmp_path):
         from prediction.ensemble_predictor import (
             EnsemblePredictor,
-            _DEFAULT_XGB_BLEND,
-            _DEFAULT_LSTM_BLEND,
+            _DEFAULT_XGB_BLEND_2WAY,
+            _DEFAULT_LSTM_BLEND_2WAY,
         )
         fake_repo = MagicMock()
         fake_repo.get.return_value = None
@@ -56,26 +59,28 @@ class TestEnsemblePredictorBlends:
 
         with patch("storage.repository.TickerWeightsRepository",
                    return_value=fake_repo):
-            xgb, lstm = pred._get_blends("AAPL")
+            xgb, lstm, rf = pred._get_blends("AAPL")
 
-        assert xgb == _DEFAULT_XGB_BLEND
-        assert lstm == _DEFAULT_LSTM_BLEND
+        assert xgb == _DEFAULT_XGB_BLEND_2WAY
+        assert lstm == _DEFAULT_LSTM_BLEND_2WAY
+        assert rf == 0.0
 
     def test_falls_back_to_defaults_on_db_exception(self, tmp_path):
         from prediction.ensemble_predictor import (
             EnsemblePredictor,
-            _DEFAULT_XGB_BLEND,
-            _DEFAULT_LSTM_BLEND,
+            _DEFAULT_XGB_BLEND_2WAY,
+            _DEFAULT_LSTM_BLEND_2WAY,
         )
         pred = EnsemblePredictor(model_dir=tmp_path)
         pred._db = MagicMock()
 
         with patch("storage.repository.TickerWeightsRepository",
                    side_effect=Exception("db error")):
-            xgb, lstm = pred._get_blends("AAPL")
+            xgb, lstm, rf = pred._get_blends("AAPL")
 
-        assert xgb == _DEFAULT_XGB_BLEND
-        assert lstm == _DEFAULT_LSTM_BLEND
+        assert xgb == _DEFAULT_XGB_BLEND_2WAY
+        assert lstm == _DEFAULT_LSTM_BLEND_2WAY
+        assert rf == 0.0
 
     def test_set_db_session_stores_db(self, tmp_path):
         from prediction.ensemble_predictor import EnsemblePredictor

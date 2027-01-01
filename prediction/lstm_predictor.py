@@ -14,7 +14,7 @@ from pathlib import Path
 
 from data.exceptions import PredictionError
 from data.models import CompositeScore, EnrichedData, PriceForecast, PredictionResult
-from prediction.base import AbstractPredictor
+from prediction.base import AbstractPredictor, round_price
 from prediction.lstm_trainer import LSTMTrainer
 
 logger = logging.getLogger(__name__)
@@ -94,19 +94,20 @@ class LSTMPredictor(AbstractPredictor):
 
             forecasts.append(PriceForecast(
                 horizon_days=h,
-                low=round(low,  4),
-                mid=round(mid,  4),
-                high=round(high, 4),
+                low=round_price(low),
+                mid=round_price(mid),
+                high=round_price(high),
                 direction=direction,      # type: ignore[arg-type]
                 confidence=confidence,
             ))
 
-        if len(forecasts) == len(horizons) and used_lstm:
+        if len(forecasts) >= min(2, len(horizons)) and used_lstm:
             return PredictionResult(
                 ticker=data.ticker,
-                current_price=round(float(data.df["close"].dropna().iloc[-1]), 4),
+                current_price=round_price(float(data.df["close"].dropna().iloc[-1])),
                 short_forecast=forecasts[0],
                 long_forecast=forecasts[1] if len(forecasts) > 1 else forecasts[0],
+                extended_forecast=forecasts[2] if len(forecasts) > 2 else None,
                 model="lstm",
             )
 

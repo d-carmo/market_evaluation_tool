@@ -85,3 +85,12 @@ def test_commodity_fetcher_returns_market_data(mocker):
     result = CommodityFetcher().fetch("GC=F", days=5)
     assert result.market_type == "commodity"
     assert result.source == "yfinance_futures"
+
+
+def test_crypto_history_of_a_reused_symbol_is_dropped():
+    from data.fetchers.crypto import _same_coin
+    index = pd.date_range("2026-01-01", periods=6, tz="UTC")
+    reused = pd.DataFrame({"close": [0.01, 0.002, 0.001, 1.5, 4.0, 0.9]}, index=index)
+    assert _same_coin(reused, "X-USD")["close"].tolist() == [1.5, 4.0, 0.9]
+    normal = reused.iloc[3:]
+    assert _same_coin(normal, "X-USD").equals(normal)

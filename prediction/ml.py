@@ -6,7 +6,7 @@ from pathlib import Path
 
 from data.exceptions import PredictionError
 from data.models import CompositeScore, EnrichedData, PriceForecast, PredictionResult
-from prediction.base import AbstractPredictor
+from prediction.base import AbstractPredictor, round_price
 from prediction.trainer import XGBoostTrainer, _LABEL_NAMES
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ class MLPredictor(AbstractPredictor):
                 break
 
             try:
-                proba = model.predict_proba(features)[0]   # shape (3,)
+                proba = trainer.calibrated_proba(model, features)   # shape (3,)
                 label_idx = int(proba.argmax())
                 direction = _DIRECTION_MAP[label_idx]
                 ml_confidence = float(proba[label_idx])
@@ -88,19 +88,20 @@ class MLPredictor(AbstractPredictor):
 
             forecasts.append(PriceForecast(
                 horizon_days=h,
-                low=round(low, 4),
-                mid=round(mid, 4),
-                high=round(high, 4),
+                low=round_price(low),
+                mid=round_price(mid),
+                high=round_price(high),
                 direction=direction,      # type: ignore[arg-type]
                 confidence=ml_confidence,
             ))
 
-        if len(forecasts) == len(horizons) and used_ml:
+        if len(forecasts) >= min(2, len(horizons)) and used_ml:
             return PredictionResult(
                 ticker=data.ticker,
-                current_price=round(float(data.df["close"].dropna().iloc[-1]), 4),
+                current_price=round_price(float(data.df["close"].dropna().iloc[-1])),
                 short_forecast=forecasts[0],
                 long_forecast=forecasts[1] if len(forecasts) > 1 else forecasts[0],
+                extended_forecast=forecasts[2] if len(forecasts) > 2 else None,
                 model="ml",
             )
 
