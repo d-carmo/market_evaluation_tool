@@ -206,6 +206,20 @@ def result(returns: pd.Series, index: pd.Series, average: pd.Series | None = Non
     return out
 
 
+def odds(returns: pd.Series, index: pd.Series, block_days: int = 180) -> dict | None:
+    """How often an option gained and beat the index fund, per holding period after costs."""
+    both = pd.concat([returns, index], axis=1, join="inner").dropna()
+    if both.empty:
+        return None
+    mine, base = both.iloc[:, 0], both.iloc[:, 1]
+    ahead = (mine > base).astype(float)
+    low, high = _block_range(ahead, block_days)
+    return {"lead_low": _block_range(mine - base, block_days)[0], "same": float((mine == base).mean()),
+            "n": len(both), "gain": float((mine > 0).mean()), "beat": float(ahead.mean()),
+            "beat_low": low, "beat_high": high, "average": float(mine.mean()),
+            "lead": float((mine - base).mean()), "bad": float(mine.quantile(0.05))}
+
+
 # ── Market light ──────────────────────────────────────────────────────────────
 
 def market_light(index_close: pd.Series, vix: pd.Series) -> pd.Series:

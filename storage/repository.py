@@ -325,6 +325,16 @@ class SuggestionRepository:
         newest = q.with_entities(func.max(SuggestionORM.bar_at)).scalar()
         return q.filter(SuggestionORM.bar_at == newest).order_by(SuggestionORM.rank).all()
 
+    def previous_ranks(self, horizon: int) -> tuple[datetime, dict[str, tuple[int, bool]]] | None:
+        """Price date of the ranking before the newest, and each stock's rank and whether it was a pick."""
+        from sqlalchemy import func
+        q = self._db.query(SuggestionORM).filter(SuggestionORM.horizon_days == horizon)
+        newest = q.with_entities(func.max(SuggestionORM.bar_at)).scalar()
+        before = q.filter(SuggestionORM.bar_at < newest).with_entities(func.max(SuggestionORM.bar_at)).scalar()
+        if before is None:
+            return None
+        return before, {r.ticker: (r.rank, r.is_pick) for r in q.filter(SuggestionORM.bar_at == before)}
+
     def unscored(self) -> list[SuggestionORM]:
         return self._db.query(SuggestionORM).filter(SuggestionORM.actual_return.is_(None)).all()
 
@@ -339,7 +349,7 @@ class SuggestionRepository:
         return {
             "n": n,
             "picks_return": sum(r.actual_return for r in rows) / n,
-            "average_return": sum(r.average_return for r in rows) / n,
+            "index_return": sum(r.index_return for r in rows) / n,
             "picks_up": sum(r.actual_return > 0 for r in rows) / n,
         }
 
@@ -357,7 +367,7 @@ class SuggestionRepository:
         return {
             "n": len(done),
             "picks_return": sum(results) / len(done),
-            "average_return": sum(rows[0].average_return for rows in done) / len(done),
+            "index_return": sum(rows[0].index_return for rows in done) / len(done),
             "picks_up": sum(r > 0 for r in results) / len(done),
         }
 

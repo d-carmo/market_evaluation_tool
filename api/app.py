@@ -240,9 +240,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         id="initial_train",
     )
     _scheduler.add_job(
-        partial(suggestions.run_update, config),
+        partial(suggestions.run_update, config),      # picks and their reasons follow every price refresh
         trigger="interval",
-        hours=24,
+        hours=config.analysis_refresh_hours,
         next_run_time=datetime.now() + timedelta(minutes=5),   # after startup training
         id="suggestions",
         max_instances=1,

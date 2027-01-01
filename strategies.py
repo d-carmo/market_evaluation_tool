@@ -24,7 +24,7 @@ from data.exceptions import MLError
 from data.models import MarketData
 from prediction import crypto_strategies as crypto
 from prediction import strategies as st
-from prediction.ranking import TRADING_COST, RankingModel, _block_range
+from prediction.ranking import BLOCKS, TRADING_COST, RankingModel, _block_range
 from storage.repository import PaperRepository, SuggestionRepository, TickerRepository
 from suggestions import load_companies, load_universe
 
@@ -35,6 +35,9 @@ INDEX, BILLS, VIX, BILL_RATE = "SPY", "CASH", "^VIX", "^IRX"
 FUNDS = {"MTUM": "momentum", "QUAL": "quality_value", "VLUE": "quality_value"}
 REBOUND_DAYS, REBOUND_BLOCK = 7, "spread"
 SHORTLIST, SHORTLIST_PER_SECTOR = 10, 3      # for people who will not buy all 30
+ODDS_YEARS = 5                   # odds count these most recent years first
+CRYPTO_ODDS_YEARS = 1            # crypto changes faster
+_ODDS_FROM = pd.Timestamp("2017-01-01")   # the stock ranking was tested from here
 _FIRST_MONTH = "2012-01-01"      # a year of prices is needed first
 _NOBODY_BEFORE = pd.Timestamp("1900-01-01")
 
@@ -87,10 +90,12 @@ def update_strategies(db: Session, config: AppConfig) -> dict:
     bills = funds[f"{BILL_RATE} close"].reindex(index.index, method="ffill").shift(1) / 100 / 12
     report["monthly"]["cash"] = [_number(v) for v in bills.reindex(window)]
     all_opens, all_closes = _with_funds(opens, funds, "open"), _with_funds(closes, funds, "close")
+    coin_odds = {}
     coin_opens, coin_closes = _coin_prices(db, config)
     if coin_closes is not None:
         rate = funds[f"{BILL_RATE} close"].reindex(index.index, method="ffill") / 100 / 12
         coin_returns = crypto.monthly(coin_opens, coin_closes, index.index, rate)
+        coin_odds = {d: crypto.every_start(coin_opens, coin_closes, d, rate) for d in config.horizons}
         report["crypto"] = crypto.report(coin_closes, coin_returns, index)
         report["monthly"].update({n: [_number(v) for v in r.reindex(window)]
                                   for n, r in coin_returns.items()})
@@ -101,6 +106,7 @@ def update_strategies(db: Session, config: AppConfig) -> dict:
         all_opens = all_opens.join(coin_opens[coins])
         all_closes = all_closes.join(coin_closes[coins])
     report["paper"] = _paper(PaperRepository(db), holdings, today, all_opens, all_closes)
+    report["odds"] = _odds(returns, coin_odds, holdings, today, config)
     path = Path(config.model_dir) / REPORT_FILE
     temp = path.with_suffix(".tmp")
     temp.write_text(json.dumps(report, allow_nan=False))
@@ -203,11 +209,44 @@ def _every_start(periods: pd.DataFrame, returns: pd.Series, months: pd.DatetimeI
     return pd.concat(chains, axis=1).mean(axis=1)
 
 
+def _odds(returns: dict[str, pd.Series], coins: dict[int, dict[str, pd.Series]], holdings: dict,
+          today: pd.Timestamp, config: AppConfig) -> list[dict]:
+    """Chance of a gain, and of beating the index fund, for everything one could buy per period."""
+    out = []
+
+    def add(days: int, name: str, mine: pd.Series, index: pd.Series, years: int, longest_from: pd.Timestamp,
+            block_days: int = 180, trusted: bool = True) -> None:
+        now = st.odds(mine[mine.index >= today - pd.DateOffset(years=years)], index, block_days)
+        ever = st.odds(mine[mine.index >= longest_from], index, block_days)
+        if now and ever:
+            # A lead must hold over both spans, so that great early years cannot vouch for today
+            proven = trusted and name != "index" and now["lead_low"] > 0 and ever["lead_low"] > 0
+            out.append({"days": days, "name": name, "years": years, "in_cash": holdings.get(name) == [BILLS],
+                        "proven": bool(proven), "recent": now, "longest": ever})
+
+    for days in config.horizons:
+        model = RankingModel(Path(config.model_dir), days)
+        if model.report() is None:
+            continue
+        periods = model.periods()
+        index = periods["index"]
+        add(days, "index", index, index, ODDS_YEARS, _ODDS_FROM)
+        for name, report in {"picks": model.report(), **model.block_reports()}.items():
+            add(days, name, periods[name] - TRADING_COST, index, ODDS_YEARS, _ODDS_FROM,
+                trusted=report.verdict == "proven")
+        for name, mine in coins.get(days, {}).items():
+            add(days, name, mine, index, CRYPTO_ODDS_YEARS, today - pd.DateOffset(years=ODDS_YEARS), block_days=60)
+    for name, mine in returns.items():
+        if name != "index":
+            add(30, name, mine, returns["index"], ODDS_YEARS, _ODDS_FROM)
+    return out
+
+
 def _light_report(light: pd.Series, funds: pd.DataFrame, config: AppConfig) -> dict:
     close = funds[f"{INDEX} close"].dropna()
     ahead = (close.shift(-21) / close - 1).dropna()
     periods = RankingModel(Path(config.model_dir), REBOUND_DAYS).periods()
-    lead = periods[REBOUND_BLOCK] - periods["average"]
+    lead = periods[REBOUND_BLOCK] - periods["index"]
     then = light.reindex(lead.index, method="ffill")
     states = []
     for colour in ("green", "amber", "red"):

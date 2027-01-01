@@ -708,6 +708,42 @@ the same code that finds new cases, and logs cases from 2026-12-31 on in `news_c
 - **Treasury bills a month ahead** called 52% of the last 40 decisions right, no better than always "no change". Their
   84% the day before a meeting is for 2004-2026.
 
+### Everything against an S&P 500 fund, as odds (2027-01-01, live)
+Picks, blocks and strategies are now measured against holding SPY over the same days, dividends included.
+Before, picks were judged against equally volatile stocks. "Proven" needs a lead after costs beyond luck; for picks also
+a lead over equally volatile stocks, because crashed companies are missing from the data; and in the odds
+table also over the last five years alone (Bitcoin's early years would otherwise pass it).
+
+Lead over SPY since 2017, points per period before costs of 0.10:
+
+| | 3 days | 7 days | 30 days |
+|---|---|---|---|
+| Top 20 | +0.03 (-0.03 to +0.09) | +0.22 (+0.07 to +0.39) | +0.51 (-0.18 to +1.23) |
+| Focused | +0.03 (-0.05 to +0.11) | +0.19 (+0.02 to +0.38) | +0.44 (-0.31 to +1.23) |
+| Spread | +0.02 (-0.04 to +0.08) | +0.12 (-0.01 to +0.26) | +0.21 (-0.38 to +0.82) |
+
+Last five years after costs, chance of a gain / of beating SPY: SPY itself 57%, 57% and 64% at 3, 7 and 30 days.
+7 days: top 20 54% / 52%. 30 days: momentum 62% / 55%, Bitcoin 53% / 53%, top 20 55% / 47%. Nothing is proven.
+
+### How much history for crypto? (2027-01-01)
+The app's formula replayed for 14 coins, 2022-2026, always from earlier data, unchanged prices left out:
+
+| History | Right at 3 / 7 / 30 days | Average error (Brier) |
+|---|---|---|
+| 6 months | 49.5 / 49.8 / 42.9% | 0.2519 / 0.2530 / 0.2777 |
+| 1 year | 51.2 / 52.1 / 50.6% | 0.2501 / 0.2498 / 0.2555 |
+| 2 years | 48.8 / 48.1 / 46.8% | 0.2506 / 0.2512 / 0.2602 |
+| 3 years | 49.5 / 50.8 / 44.9% | 0.2503 / 0.2505 / 0.2550 |
+| 5 years | 51.1 / 51.7 / 51.8% | 0.2498 / 0.2494 / 0.2499 |
+
+Short windows follow the last boom or crash into its reversal, so the forecast keeps five years. The odds
+table describes the recent record instead and counts crypto's last 12 months, with five years alongside.
+
+### Why a stock is picked (2027-01-01, live)
+Each ranking now stores what moved a stock's score, as exact additive effects of the model's inputs relative to
+the average stock. On 2026-12-31 most picks shared two reasons: large daily swings and a price
+far below the one-year high. The list is then largely one bet on a rebound, which the tab says.
+
 ## Known limits
 
 - The ticker list was chosen with hindsight, which flatters every backtest here.

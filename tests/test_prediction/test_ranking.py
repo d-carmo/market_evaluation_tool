@@ -51,6 +51,13 @@ def panel(stocks, earnings):
     return build_ranking_panel(stocks, earnings, MEMBERS)
 
 
+def _fund(panel):
+    """An index fund that earns 0.01% a day."""
+    days = pd.DatetimeIndex(np.sort(panel["date"].unique()))
+    price = 100 * 1.0001 ** np.arange(len(days))
+    return pd.DataFrame({"open": price, "close": price}, index=days)
+
+
 @pytest.fixture(scope="module")
 def trained(panel, tmp_path_factory):
     path = tmp_path_factory.mktemp("ranking")
@@ -58,7 +65,7 @@ def trained(panel, tmp_path_factory):
         patch.setattr(ranking, "_TREES", 40)
         patch.setattr(ranking, "MIN_STOCKS", 30)
         patch.setattr(ranking, "N_PICKS", 3)
-        report = RankingModel(path, 7).train_and_save(panel, SECTORS)
+        report = RankingModel(path, 7).train_and_save(panel, SECTORS, _fund(panel))
     return path, report
 
 
@@ -89,7 +96,7 @@ def test_features_do_not_look_ahead(stocks, earnings, panel):
 def test_model_finds_a_real_pattern_and_reports_it(panel, trained):
     path, report = trained
     assert report.edge > 0 and report.edge_low <= report.edge <= report.edge_high
-    assert report.picks_return > report.average_return
+    assert report.picks_return > report.index_return == pytest.approx(0.0004, abs=0.0001)
     latest = panel[panel["date"] == panel["date"].max()]
     scores = pd.Series(RankingModel(path, 7).score(latest), index=latest["ticker"])
     assert scores["S28":].mean() > scores[:"S03"].mean()
@@ -114,7 +121,7 @@ def test_walk_forward_only_trains_on_the_past(panel, monkeypatch):
 @pytest.mark.parametrize("edge, low, verdict", [
     (0.004, 0.002, "proven"), (0.004, -0.001, "weak"), (0.0005, 0.0001, "none")])
 def test_verdict_counts_trading_costs(trained, edge, low, verdict):
-    assert replace(trained[1], fair_edge=edge, fair_low=low).verdict == verdict
+    assert replace(trained[1], edge=edge, edge_low=low, fair_edge=0.004).verdict == verdict
 
 
 def test_suggest_marks_picks_and_keeps_the_watchlist(panel, trained, monkeypatch):
@@ -138,6 +145,7 @@ def test_scoring_and_live_record():
     Base.metadata.create_all(engine)
     today = datetime.combine(datetime.now(timezone.utc).date(), datetime.min.time())
     index = pd.date_range(end=today, periods=21, tz="UTC")
+    fund = pd.DataFrame({"open": 50.0, "close": np.linspace(50, 60, 21)}, index=index)
     history = {t: pd.DataFrame({"open": c, "close": c}, index=index)
                for t, c in (("A", np.linspace(100, 120, 21)), ("B", 100.0))}
     with Session(engine) as db:
@@ -146,10 +154,10 @@ def test_scoring_and_live_record():
         repo.replace_for_bar(old, [_row(old, "A")])
         repo.replace_for_bar(old, [_row(old, "A")])          # a second run replaces the first
         repo.replace_for_bar(recent, [_row(recent, "A")])    # target is today: not final yet
-        assert score_past(repo, history) == 1
+        assert score_past(repo, history, fund) == 1
         assert repo.live_record(7) == {
             "n": 1, "picks_return": pytest.approx(107 / 101 - 1),   # bought at the next open
-            "average_return": pytest.approx((107 / 101 - 1) / 2),
+            "index_return": pytest.approx((50 + 7 * 0.5) / 50 - 1),
             "picks_up": 1.0}
         assert len(repo.unscored()) == 1
         assert repo.latest(7)[0].bar_at == recent
@@ -224,10 +232,11 @@ def test_risk_weights_give_jumpier_stocks_less():
 def test_block_results_use_the_suggested_sizes():
     n = ranking.MIN_STOCKS
     scored = pd.DataFrame({"date": pd.Timestamp("2026-01-05"), "ticker": [f"T{i}" for i in range(n)],
-                           "sector": "x", "score": -np.arange(n), "vol": 0.02, "ret": 0.0})
+                           "sector": "x", "score": -np.arange(n), "vol": 0.02, "ret": 0.0, "index": 0.01})
     scored.loc[0, ["vol", "ret"]] = 0.04, 0.10             # best ranked, twice as jumpy
     report = ranking.summarise(scored, 7, "2026-01-05", ranking.Block(3))
     assert report.picks_return == pytest.approx(0.10 * 0.5 / 2.5)
+    assert report.edge == pytest.approx(0.01) and report.chance_beat == 1
 
 
 def test_block_outlook_widens_with_volatility(trained):
@@ -243,18 +252,18 @@ def test_live_blocks_count_finished_blocks_once():
     Base.metadata.create_all(engine)
     def row(day, ticker, blocks, result):
         r = _row(datetime(2026, 1, day), ticker)
-        r.blocks, r.actual_return, r.average_return = blocks, result, 0.01
+        r.blocks, r.actual_return, r.index_return = blocks, result, 0.01
         return r
     with Session(engine) as db:
         db.add_all([row(1, "A", "focused,spread", 0.04), row(1, "B", "focused", 0.02),
                     row(1, "C", None, 0.5), row(2, "A", "focused", 0.1), row(2, "B", "focused", None)])
         assert SuggestionRepository(db).live_blocks(7, "focused") == {
-            "n": 1, "picks_return": pytest.approx(0.03), "average_return": pytest.approx(0.01),
+            "n": 1, "picks_return": pytest.approx(0.03), "index_return": pytest.approx(0.01),
             "picks_up": 1.0}
         assert SuggestionRepository(db).live_blocks(30, "focused") == {"n": 0}
 
 
-def test_blocks_endpoint_suggests_at_most_one(panel, trained, monkeypatch):
+def test_blocks_endpoint_suggests_at_most_one_per_period(panel, trained, monkeypatch):
     import api.routes.suggestions as route
     from types import SimpleNamespace
     from suggestions import _latest_rows, _suggest
@@ -279,9 +288,10 @@ def test_a_lead_from_jumpier_stocks_does_not_count():
                         columns=["date", "ticker", "vol"])
     rows["score"] = rows["vol"]                                  # simply prefers volatile stocks
     rows["ret"] = rows["vol"] * 0.01 + rng.normal(0, 0.001, len(rows))
+    rows["index"] = 0.005                                        # about what the average stock earned
     report = ranking.summarise(rows, 7, "2021-12-01")
-    assert report.edge_low > 0.002                               # far ahead of the average stock
-    assert abs(report.fair_edge) < 0.001 and report.verdict == "none"
+    assert report.edge_low > 0.002                               # far ahead of the index fund
+    assert abs(report.fair_edge) < 0.001 and report.verdict == "weak"
 
 
 def test_scores_average_several_models_and_survive_saving(panel, tmp_path, monkeypatch):

@@ -7,17 +7,19 @@ import pandas as pd
 import streamlit as st
 
 from ui.api_client import APIClient
+from ui.components.reasons import main_reasons, rank_change, render_reasons, shared_theme
 from ui.components.trade_block import render_trade_block
 from ui.formatting import price_text
 
 logger = logging.getLogger(__name__)
 
 _VERDICTS = {
-    "proven": (st.success, "Picks reliably beat equally jumpy stocks in testing, even after trading costs."),
-    "weak": (st.warning, "Picks did better than equally jumpy stocks in testing, but by too little "
-                         "to rule out luck once trading costs are counted. Treat them as ideas to "
-                         "look into, not as proven."),
-    "none": (st.error, "Picks did not beat equally jumpy stocks after trading costs in testing."),
+    "proven": (st.success, "✅ **Proven:** picks reliably beat an S&P 500 fund in testing, even after trading costs."),
+    "weak": (st.warning, "Picks did better than an S&P 500 fund in testing, but not reliably: it could be "
+                         "luck once trading costs are counted. Treat them as ideas to look into, not as "
+                         "proven. The fund is the safer default."),
+    "none": (st.error, "Picks did not beat an S&P 500 fund after trading costs in testing. Simply holding the fund "
+                       "would have done as well."),
 }
 
 
@@ -25,10 +27,12 @@ def _signed(value: float | None, digits: int = 1) -> str:
     return "—" if value is None else f"{value * 100:+.{digits}f}%"
 
 
-def _table(rows: list[dict]) -> pd.DataFrame:
+def _table(rows: list[dict], compared: bool) -> pd.DataFrame:
     return pd.DataFrame([{
         "Rank": r["rank"],
+        "Change": rank_change(r["rank"], r["previous_rank"], compared),
         "Ticker": r["ticker"],
+        "Main reasons": main_reasons(r["reasons"]),
         "Price": price_text(r["price"]),
         "Normal swing": "—" if r["typical_move"] is None else f"±{r['typical_move'] * 100:.1f}%",
         "Past 6 months": _signed(r["momentum_6m"], 0),
@@ -47,19 +51,18 @@ def _render_horizon(data: dict) -> None:
 
     cols = st.columns(4)
     cols[0].metric("Average gain of picks", _signed(tested["picks_return"], 2),
-                   delta=f"{tested['edge'] * 100:+.2f} pts vs average stock",
-                   help=f"Per {data['horizon_days']}-day period, before costs of about "
+                   delta=f"{tested['edge'] * 100:+.2f} pts vs S&P 500",
+                   help=f"An S&P 500 fund made {_signed(tested['index_return'], 2)} over the same days. Per {data['horizon_days']}-day period, before costs of about "
                         f"{tested['cost'] * 100:.1f}%. 95% range of the difference: "
                         f"{tested['edge_low'] * 100:+.2f} to {tested['edge_high'] * 100:+.2f} points.")
     cols[1].metric("Picks that gained", f"{tested['picks_up'] * 100:.0f}%",
                    delta=f"{tested['average_up'] * 100:.0f}% of all stocks did", delta_color="off")
     cols[2].metric("Bad period (1 in 20)", _signed(tested["bad_period"]),
                    help="The picks together lost at least this much in the worst 5% of periods.")
-    cols[3].metric("Years ahead of average", f"{tested['years_ahead']} of {tested['years']}")
-    st.caption(f"**Lead over equally jumpy stocks: {tested['fair_edge'] * 100:+.2f} points** "
-               f"(95% range {tested['fair_low'] * 100:+.2f} to {tested['fair_high'] * 100:+.2f}). This "
-               "decides the verdict: picks move more than the average stock, and jumpy companies that "
-               "crashed out of the index are missing from the data, which flatters the lead over the average.")
+    cols[3].metric("Years ahead of S&P 500", f"{tested['years_ahead']} of {tested['years']}")
+    st.caption(f"**S&P 500** means a low-cost index fund (SPY), dividends included, bought and sold on the same "
+               f"days. The picks swing more than the fund, so part of any lead is pay for extra risk: "
+               f"against stocks that swing as much as they do, the lead is {tested['fair_edge'] * 100:+.2f} points.")
     st.caption(f"Tested on {tested['n_stocks']} stocks since {tested['test_from'][:4]}, always "
                "ranking with a model trained only on earlier data and buying at the next "
                "market open. The ranking averages five models, and the test covers every possible "
@@ -69,7 +72,18 @@ def _render_horizon(data: dict) -> None:
 
     picks = [r for r in data["suggestions"] if r["is_pick"]]
     st.subheader(f"Best ranked for the next {data['horizon_days']} days")
-    st.dataframe(_table(picks), use_container_width=True, hide_index=True)
+    compared = data["compared_with"]
+    st.dataframe(_table(picks, bool(compared)), use_container_width=True, hide_index=True)
+    theme = shared_theme(picks)
+    if theme:
+        st.caption(f"⚠️ **Most picks share the same reasons:** {theme}. They will tend to rise and fall together.")
+    render_reasons(picks, str(data["horizon_days"]))
+    updated = f"Re-evaluated {data['generated_at'][:16].replace('T', ' ')} UTC, like after every price update."
+    if compared:
+        updated += f" **Change** is against the ranking of {compared[:10]}."
+        if data["dropped"]:
+            updated += f" No longer a pick: {', '.join(data['dropped'])}."
+    st.caption(updated)
     st.caption(f"Top {len(picks)} of {data['n_ranked']} S&P 500 stocks, using prices of {data['bar_at'][:10]}. "
                "The record above is for buying all of them in equal parts, not any single one.")
 
@@ -78,7 +92,7 @@ def _render_horizon(data: dict) -> None:
     mine = [r for r in data["suggestions"] if r["in_watchlist"]]
     if mine:
         with st.expander(f"How your {len(mine)} stocks rank"):
-            st.dataframe(_table(mine), use_container_width=True, hide_index=True)
+            st.dataframe(_table(mine, bool(compared)), use_container_width=True, hide_index=True)
             st.caption("Stocks outside the S&P 500 show the rank they would have had. They are "
                        "never picks, because the test does not cover them.")
 
@@ -87,7 +101,7 @@ def _render_horizon(data: dict) -> None:
         c1, c2, c3 = st.columns(3)
         c1.metric("Picks scored", live["n"])
         c2.metric("Average gain", _signed(live["picks_return"], 2),
-                  delta=f"{(live['picks_return'] - live['average_return']) * 100:+.2f} pts vs average stock")
+                  delta=f"{(live['picks_return'] - live['index_return']) * 100:+.2f} pts vs S&P 500")
         c3.metric("Picks that gained", f"{live['picks_up'] * 100:.0f}%")
     else:
         st.caption(f"No results yet. The first picks are scored about {data['horizon_days']} days "

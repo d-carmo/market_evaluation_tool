@@ -198,3 +198,13 @@ def test_short_lists_limit_each_sector():
     grid = pd.DataFrame({"date": [DAYS[0]] * 5, "ticker": list("abcde"), "sector": list("xxxyy"),
                          "rank": [1.0, 0.9, 0.8, 0.7, 0.6]})
     assert st.best(grid, "rank", 3, per_sector=2) == {DAYS[0]: ["a", "b", "d"]}
+
+
+def test_odds_count_gains_and_wins_over_the_index():
+    dates = pd.date_range("2024-01-31", periods=4, freq="ME")
+    mine, index = pd.Series([0.02, -0.01, 0.03, 0.01], dates), pd.Series([0.01, -0.02, 0.04, 0.01], dates)
+    got = st.odds(mine, index)
+    assert (got["n"], got["gain"], got["beat"]) == (4, 0.75, 0.5)        # a tie does not beat it
+    assert got["same"] == 0.25 and got["lead_low"] <= got["lead"]
+    assert got["lead"] == pytest.approx(0.0025) and got["average"] == pytest.approx(0.0125)
+    assert st.odds(mine, index.iloc[:0]) is None

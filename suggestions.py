@@ -6,6 +6,7 @@ The API runs this daily. To run it by hand:  python suggestions.py [--retrain]
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -23,14 +24,17 @@ from data.exceptions import MLError
 from features import build_features_all
 from prediction.pooled import add_forward_returns
 from prediction.ranking import (
-    BLOCKS, MIN_STOCKS, N_PICKS, RankingModel, build_ranking_panel, in_block, typical_move,
+    BLOCKS, MIN_STOCKS, N_PICKS, RankingModel, build_ranking_panel, holding_returns, in_block,
+    typical_move,
 )
+from prediction.reasons import explain
 from storage.orm_models import SuggestionORM
 from storage.repository import SuggestionRepository, TickerRepository
 
 logger = logging.getLogger(__name__)
 
 UNIVERSE_FILE = Path(__file__).parent / "universe.csv"
+INDEX_FUND = "SPY"     # what the picks are measured against
 _RECENT_BARS = 500     # enough for every indicator when no training is due
 
 
@@ -61,6 +65,10 @@ def update_suggestions(db: Session, config: AppConfig, retrain: bool = False) ->
     if len(market) < MIN_STOCKS:
         raise MLError(f"suggestions need at least {MIN_STOCKS} stocks, got {len(market)}")
 
+    fund = fetch_all({INDEX_FUND: "stock"}, config.suggestion_history_days, cache, 1).get(INDEX_FUND)
+    if fund is None:
+        raise MLError(f"suggestions need prices of {INDEX_FUND} to compare with")
+
     models = {h: RankingModel(Path(config.model_dir), h) for h in config.horizons}
     due = [h for h, m in models.items() if retrain or m.age_days() >= config.suggestion_retrain_days]
     full = market
@@ -70,15 +78,15 @@ def update_suggestions(db: Session, config: AppConfig, retrain: bool = False) ->
     earnings = load_earnings(sorted(enriched), Path(".cache"))
     panel = build_ranking_panel(enriched, earnings, members)
     for h in due:
-        report = models[h].train_and_save(panel, sectors)
-        logger.info("Ranking model h=%dd: picks beat the average by %.2f%% (%.2f%% to %.2f%%)",
+        report = models[h].train_and_save(panel, sectors, fund.df)
+        logger.info("Ranking model h=%dd: picks beat the index fund by %.2f%% (%.2f%% to %.2f%%)",
                     h, report.edge * 100, report.edge_low * 100, report.edge_high * 100)
 
     latest = _latest_rows(panel)
     rows = [row for h, m in models.items() for row in _suggest(latest, m, watchlist, sectors)]
     repo = SuggestionRepository(db)
     repo.replace_for_bar(latest["date"].iloc[0].to_pydatetime(), rows)
-    score_past(repo, {t: d.df for t, d in full.items()})
+    score_past(repo, {t: d.df for t, d in full.items()}, fund.df)
     return len(rows)
 
 
@@ -101,9 +109,10 @@ def _suggest(rows: pd.DataFrame, model: RankingModel, watchlist: set[str],
     swing = typical_move(rows["vol"], model.horizon)
     ranked = rows[rows["member"]].assign(sector=lambda r: r["ticker"].map(sectors))
     blocks = {name: set(ranked.loc[in_block(ranked, b), "ticker"]) for name, b in BLOCKS.items()}
+    reasons = explain(rows, model.effects(rows))
     out = []
     better = 0
-    for row, move in zip(rows.itertuples(), swing):
+    for row, move, why in zip(rows.itertuples(), swing, reasons):
         rank = better + 1
         better += row.member
         is_pick = bool(row.member and rank <= N_PICKS)
@@ -118,6 +127,7 @@ def _suggest(rows: pd.DataFrame, model: RankingModel, watchlist: set[str],
             in_watchlist=row.ticker in watchlist, price=float(row.close),
             typical_move=_number(move), momentum_6m=_number(row.mom_120),
             earnings_surprise=_number(row.earn_surprise), earnings_in_days=_number(row.earn_next),
+            reasons=json.dumps(why),
         ))
     return out
 
@@ -126,8 +136,9 @@ def _number(value: float) -> float | None:
     return float(value) if np.isfinite(value) else None
 
 
-def score_past(repo: SuggestionRepository, history: dict[str, pd.DataFrame]) -> int:
-    """Fill in what buying at the next open earned, for each suggestion and the average stock."""
+def score_past(repo: SuggestionRepository, history: dict[str, pd.DataFrame],
+               fund: pd.DataFrame) -> int:
+    """Fill in what buying at the next open earned, for each suggestion, the average stock and the index fund."""
     pending = repo.unscored()
     if not pending:
         return 0
@@ -147,11 +158,13 @@ def score_past(repo: SuggestionRepository, history: dict[str, pd.DataFrame]) -> 
         known = prices.dropna(subset=["ret"])
         outcome = known.set_index(["date", "ticker"])["ret"]
         average = known.groupby("date")["ret"].mean()
+        index = holding_returns(fund, horizon)
         for s in pending:
             key = (pd.Timestamp(s.bar_at), s.ticker)
-            if s.horizon_days == horizon and key in outcome.index:
+            if s.horizon_days == horizon and key in outcome.index and pd.notna(index.get(key[0])):
                 s.actual_return = float(outcome[key])
                 s.average_return = float(average[key[0]])
+                s.index_return = float(index[key[0]])
                 done += 1
     repo.commit()
     return done

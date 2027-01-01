@@ -8,12 +8,13 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import streamlit as st
 
+from ui.components.reasons import main_reasons, render_reasons, shared_theme
 from ui.formatting import price_text
 
 _VERDICTS = {
-    "proven": "Reliably beat equally jumpy stocks in testing, after costs",
-    "weak": "Ahead of equally jumpy stocks in testing, but it could be luck",
-    "none": "Did not beat equally jumpy stocks after costs in testing",
+    "proven": "✅ Proven: reliably beat an S&P 500 fund in testing, after costs",
+    "weak": "Ahead of an S&P 500 fund in testing, not proven",
+    "none": "Did not beat an S&P 500 fund after costs in testing",
 }
 
 
@@ -63,15 +64,16 @@ def _warnings(block: dict) -> list[str]:
 
 
 def render_trade_block(blocks: list[dict]) -> None:
-    best = next((b for b in blocks if b["recommended"]), None)
+    suggested = [b for b in blocks if b["recommended"]]
+    best = max(suggested, key=lambda b: (b["tested"]["verdict"] == "proven", b["tested"]["edge_low"]), default=None)
     st.subheader("Suggested trade block" if best else "Trade blocks")
     if not blocks:
         st.info("No trade block yet. It appears after the next update.")
         return
     if best is None:
-        st.warning("No block reliably beat equally jumpy stocks in testing, so none is suggested. "
+        st.warning("No block was ahead of an S&P 500 fund after costs in testing, so the fund had the better odds. "
                    "They are shown for comparison only.")
-    start = best or max(blocks, key=lambda b: b["tested"]["fair_low"])
+    start = best or max(blocks, key=lambda b: b["tested"]["edge_low"])
 
     periods = sorted({b["horizon_days"] for b in blocks})
     c1, c2, c3 = st.columns([1, 2, 1])
@@ -86,12 +88,14 @@ def render_trade_block(blocks: list[dict]) -> None:
     tested = block["tested"]
 
     verdict = _VERDICTS[tested["verdict"]]
-    if block["recommended"]:
-        st.success(f"Suggested block. {verdict}.")
-    elif tested["verdict"] == "proven":
-        st.info(f"{verdict}.")
+    odds = (f"It gained in {tested['chance_profit'] * 100:.0f}% of {period}-day periods (S&P 500 fund: "
+            f"{tested['chance_profit_index'] * 100:.0f}%) and beat the fund in {tested['chance_beat'] * 100:.0f}%.")
+    if tested["verdict"] == "proven":
+        st.success(f"{'Suggested block. ' if block['recommended'] else ''}{verdict}. {odds}")
+    elif block["recommended"]:
+        st.info(f"Best block for {period} days. {verdict}. {odds}")
     else:
-        st.warning(f"{verdict}. Not suggested.")
+        st.warning(f"{verdict}. {odds}")
 
     how = "" if block["recommended"] else "How the test would trade it: "
     st.markdown(f"{how}**Buy** the amounts below at the next market open after {_day(block['bar_at'])}. "
@@ -109,24 +113,28 @@ def render_trade_block(blocks: list[dict]) -> None:
                     f"{_money(block['outcome_high'] * amount)}".replace("$", "\\$"))
     cols[2].metric("Chance of a profit", f"{tested['chance_profit'] * 100:.0f}%",
                    help="Share of tested periods with a gain after costs.")
-    cols[2].caption(f"{tested['chance_profit_average'] * 100:.0f}% if you bought every stock")
-    cols[3].metric("Chance of beating the average", f"{tested['chance_beat'] * 100:.0f}%",
-                   help=f"95% range of the lead: {tested['edge_low'] * 100:+.2f} to "
+    cols[2].caption(f"{tested['chance_profit_index'] * 100:.0f}% with an S&P 500 fund")
+    cols[3].metric("Chance of beating the S&P 500", f"{tested['chance_beat'] * 100:.0f}%",
+                   help=f"After costs. 95% range of the average lead: {tested['edge_low'] * 100:+.2f} to "
                         f"{tested['edge_high'] * 100:+.2f} points, before costs. Ahead in "
                         f"{tested['years_ahead']} of {tested['years']} years.")
-    cols[3].caption(f"{tested['edge'] * 100:+.2f} pts per period, {tested['fair_edge'] * 100:+.2f} "
-                    "against equally jumpy stocks")
+    cols[3].caption(f"{tested['edge'] * 100:+.2f} pts per period on average, before costs")
 
     for text in _warnings(block):
         st.caption(f"⚠️ {text}")
 
     st.dataframe(pd.DataFrame([{
         "Ticker": s["ticker"], "Company": s["name"], "Sector": s["sector"],
+        "Main reasons": main_reasons(s["reasons"]),
         "Price": price_text(s["price"]), "Usual move": "—" if s["typical_move"] is None else f"±{s['typical_move'] * 100:.1f}%",
         "Buy for": f"${amount * s['weight']:,.2f}", "Share of total": f"{s['weight'] * 100:.1f}%",
         "Shares": f"{amount * s['weight'] / s['price']:.4g}",
         "Past 6 months": "—" if s["momentum_6m"] is None else f"{s['momentum_6m'] * 100:+.0f}%",
     } for s in block["stocks"]]), use_container_width=True, hide_index=True)
+    theme = shared_theme(block["stocks"])
+    if theme:
+        st.caption(f"**Why these stocks:** mostly {theme}.")
+    render_reasons(block["stocks"], "block")
     st.caption(f"Amounts are sized by risk: a stock that usually moves twice as much over {period} days "
                "gets half the money. They do not mean one stock is expected to earn more than another.")
     small = sum(amount * s["weight"] < s["price"] for s in block["stocks"])
@@ -140,8 +148,8 @@ def render_trade_block(blocks: list[dict]) -> None:
             "Average outcome": _pct(b["outcome_average"]),
             "Likely range": f"{_pct(b['outcome_low'])} to {_pct(b['outcome_high'])}",
             "Chance of a profit": f"{b['tested']['chance_profit'] * 100:.0f}%",
-            "Lead over average stock": f"{b['tested']['edge'] * 100:+.2f} pts",
-            "Lead over equally jumpy": f"{b['tested']['fair_edge'] * 100:+.2f} pts",
+            "Lead over S&P 500": f"{b['tested']['edge'] * 100:+.2f} pts",
+            "95% range": f"{b['tested']['edge_low'] * 100:+.2f} to {b['tested']['edge_high'] * 100:+.2f}",
             "Test result": _VERDICTS[b["tested"]["verdict"]],
             "Suggested": "Yes" if b["recommended"] else "",
         } for b in blocks]), use_container_width=True, hide_index=True)
@@ -149,7 +157,7 @@ def render_trade_block(blocks: list[dict]) -> None:
     live = block["live"]
     if live["n"]:
         st.caption(f"Live so far: {live['n']} finished blocks averaged {_pct(live['picks_return'])} "
-                   f"before costs, against {_pct(live['average_return'])} for the average stock.")
+                   f"before costs, against {_pct(live['index_return'])} for an S&P 500 fund.")
     else:
         st.caption(f"No live results yet. The first arrive about {period} days after the block "
                    "was made. The outcome describes the whole block, not any single company.")

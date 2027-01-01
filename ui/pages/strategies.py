@@ -30,6 +30,7 @@ _GUIDE = {
 }
 _CRYPTO = {"bitcoin": "Bitcoin", "bitcoin_trend": "Bitcoin, trend following",
            "ethereum": "Ethereum", "ethereum_trend": "Ethereum, trend following"}
+_OPTIONS = {"picks": "Top 20 picks", "focused": "Focused block (10 stocks)", "spread": "Spread block (15 stocks)"}
 _LIGHTS = {"green": ("🟢 Green", "The market is rising and calm."),
            "amber": ("🟠 Amber", "The market is rising but nervous. Expect larger swings."),
            "red": ("🔴 Red", "The S&P 500 is below its 200-day average. Large losses were about "
@@ -43,7 +44,7 @@ _COLOURS = {"index": ("#257de0", "#338ced"), "momentum": ("#f47230", "#e76624"),
 
 
 def _name(key: str) -> str:
-    return "Savings" if key == "cash" else _CRYPTO.get(key) or _GUIDE[key][0]
+    return "Savings" if key == "cash" else _CRYPTO.get(key) or _OPTIONS.get(key) or _GUIDE[key][0]
 
 
 def _pct(value: float | None, digits: int = 1) -> str:
@@ -82,10 +83,64 @@ def _use_mix(mix: dict[str, int], amount: int) -> None:
         st.session_state[f"mix_{name}"] = mix.get(name, 0)
 
 
+def _span(years: int) -> str:
+    return "12 months" if years == 1 else f"{years} years"
+
+
+def _odds(report: dict) -> None:
+    def name(key: str) -> str:
+        return "S&P 500 fund" if key == "index" else _name(key)
+
+    periods = sorted({o["days"] for o in report.get("odds", [])})
+    if not periods:
+        st.info("The odds appear after the next update.")
+        return
+    st.subheader("Best odds for the next days")
+    proven = sorted({_name(o["name"]) for o in report["odds"] if o["proven"]})
+    if proven:
+        st.success(f"✅ **Proven to beat the S&P 500:** {', '.join(proven)}.")
+    for column, days in zip(st.columns(len(periods)), periods):
+        best = guide.best_odds(report, days)
+        if best is None:
+            continue
+        gain, beat = best
+        with column.container(border=True):
+            st.markdown(f"**{days} days**")
+            for label, key, best in (("Likeliest to gain", "gain", gain),
+                                     ("Likeliest to beat the S&P 500", "beat", beat)):
+                st.caption(label)
+                record = best["recent"]
+                st.markdown(f"#### {name(best['name'])}: {record[key] * 100:.0f}%")
+                st.caption(f"Why: {'gained' if key == 'gain' else 'beat the fund'} that often over the last "
+                           f"{_span(best['years'])}. Average {_pct(record['average'])}, bad case {_pct(record['bad'])}.")
+    days = st.radio("Period", periods, index=len(periods) - 1, format_func=lambda d: f"{d} days",
+                    horizontal=True, key="odds_period")
+    _table([{
+        "Option": name(o["name"]),
+        "Proven": "✅ Yes" if o["proven"] else "Yardstick" if o["name"] == "index" else "No",
+        "Chance of a gain": f"{r['gain'] * 100:.0f}%",
+        "Chance to beat S&P 500": "—" if o["name"] == "index" else f"{r['beat'] * 100:.0f}%" + (
+            f" (same {r['same'] * 100:.0f}%)" if r["same"] else ""),
+        "Likely true chance": "—" if o["name"] == "index" else
+        f"{r['beat_low'] * 100:.0f} to {r['beat_high'] * 100:.0f}%",
+        "Average result": _pct(r["average"]), "Bad case (1 in 20)": _pct(r["bad"]),
+        "Based on": f"Last {_span(o['years'])}",
+        "Longer record: gain / beat": f"{o['longest']['gain'] * 100:.0f}%" + (
+            "" if o["name"] == "index" else f" / {o['longest']['beat'] * 100:.0f}%"),
+        "Today": "Its rule says stay in cash" if o["in_cash"] else "",
+    } for o in guide.ranked_odds(report, days) for r in [o["recent"]]])
+    st.caption("Share of past periods, after trading costs, compared with an S&P 500 fund over the same days. Crypto counts "
+               "the last 12 months, because it changes faster; its longer record is five years. For the rest "
+               "that is five years, and since 2017. 50% is a coin toss. Trend following earns interest while in cash, which counts as a gain. **Same** counts periods in which the option held the fund itself. **Proven** means the average lead over the "
+               "fund is too large to be luck, over both the recent and the longer record. A high chance of a gain mostly reflects a rising market, so compare it with the "
+               "fund's. A frequent small gain can still come with a rare large loss: see the bad case.")
+
+
 def _guide(report: dict) -> None:
     suggestions = guide.suggest(report)
     st.markdown("A suggestion for each strategy today. These are **best guesses** based on the tests, "
                 "the market light and common rules of thumb. They do not know your situation.")
+    _odds(report)
     st.subheader("When do you need the money?")
     st.table(pd.DataFrame(guide.by_time(report), columns=["Needed in", "Best guess"]).set_index("Needed in"))
 
@@ -164,11 +219,10 @@ def _summary(report: dict) -> None:
     winners = [_name(n) for n, s in tested.items()
                if n != "index" and s["longest"]["lead_index"][1] > 0]
     if winners:
-        st.success(f"Beat the index fund reliably in testing: {', '.join(winners)}.")
+        st.success(f"✅ **Proven to beat the index fund in testing:** {', '.join(winners)}.")
     else:
-        st.info("**No strategy reliably beat simply owning the index fund.** Some were ahead, but by "
-                "too little to rule out luck. That makes the index fund the sensible core and the "
-                "others smaller additions.")
+        st.info("**None is proven to beat the index fund yet.** Some were ahead: the Guide ranks them by "
+                "their odds. The index fund is the sensible core and the others smaller additions.")
     _table([{
         "Strategy": _name(n), "Test result": _verdict(n, s["longest"], tested["index"]["longest"]),
         "Growth per year": _pct(s["recent"]["growth"]), "Worst drop": _pct(s["recent"]["worst_drop"], 0),
@@ -187,7 +241,7 @@ def _summary(report: dict) -> None:
         "Light": _LIGHTS[s["light"]][0], "Share of days": f"{s['share'] * 100:.0f}%",
         "S&P 500 over the next month": _pct(s["next_month"]),
         "Chance it rose": f"{s['chance_up'] * 100:.0f}%", "Bad month (1 in 20)": _pct(s["bad_month"]),
-        "7-day block vs average stock": "—" if s["block_lead"] is None else
+        "7-day block vs S&P 500": "—" if s["block_lead"] is None else
         f"{s['block_lead'] * 100:+.2f} pts ({s['block_range'][0] * 100:+.2f} to "
         f"{s['block_range'][1] * 100:+.2f}, {s['block_weeks']} weeks)",
     } for s in light["states"]])

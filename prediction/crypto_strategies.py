@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from prediction import strategies as st
+from prediction.ranking import holding_returns
 
 BITCOIN, ETHEREUM = "BTC-USD", "ETH-USD"
 CRYPTO_COST = 0.002          # buying and selling once; coins cost more to trade than stocks
@@ -38,6 +39,19 @@ def monthly(opens: pd.DataFrame, closes: pd.DataFrame, months: pd.DatetimeIndex,
             up = above_average(closes[coin]).reindex(months).dropna()
             held = st.trend_returns(held[held.index > up.index[0]], bills.shift(1), up, CRYPTO_COST)
         out[name] = held
+    return out
+
+
+def every_start(opens: pd.DataFrame, closes: pd.DataFrame, days: int, bills: pd.Series) -> dict[str, pd.Series]:
+    """Return of every crypto strategy over `days` days, for every possible day to start."""
+    out = {}
+    for name, coin in STRATEGIES.items():
+        prices = pd.DataFrame({"open": opens[coin], "close": closes[coin]}).dropna()
+        held = holding_returns(prices, days) - CRYPTO_COST
+        if name.endswith("_trend"):
+            up = above_average(closes[coin]).reindex(held.index)
+            held = held.where(up.eq(True), bills.reindex(held.index, method="ffill") * days / 30).where(up.notna())
+        out[name] = held.dropna()
     return out
 
 

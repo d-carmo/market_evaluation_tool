@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-NOT_AHEAD, MAYBE, RELIABLE = "Did not beat the index", "Ahead, but could be luck", "Beat the index reliably"
+NOT_AHEAD, MAYBE, RELIABLE = "Did not beat the index", "Ahead, not proven", "✅ Proven to beat the index"
 CORE, SMALL, WAIT, SWAP, SKIP = ("✅ Core", "🟡 Small part", "⏳ Wait in cash",
                                  "🔁 Only instead of the index", "⛔ Skip for now")
 
@@ -177,13 +177,28 @@ def _crypto(data: dict) -> list[Suggestion]:
     return out
 
 
+def ranked_odds(report: dict, days: int) -> list[dict]:
+    """Everything one could buy for a period: proven first, then the best chance of a gain."""
+    return sorted((o for o in report.get("odds", []) if o["days"] == days),
+                  key=lambda o: (not o["proven"], o["in_cash"], -o["recent"]["gain"]))
+
+
+def best_odds(report: dict, days: int) -> tuple[dict, dict] | None:
+    """The option likeliest to gain, and the one likeliest to beat the index fund, if bought today."""
+    options = [o for o in ranked_odds(report, days) if not o["in_cash"]]
+    others = [o for o in options if o["name"] != "index"]
+    if not others:
+        return None
+    return (max(options, key=lambda o: o["recent"]["gain"]), max(others, key=lambda o: o["recent"]["beat"]))
+
+
 def by_time(report: dict) -> list[tuple[str, str]]:
     """Best guess for money that is needed at a certain time."""
     light = report["light"]
     state = next(s for s in light["states"] if s["light"] == light["now"])
     return [
-        ("3 to 7 days", "Savings. No short-term strategy here has beaten its costs reliably. Top picks shows "
-                        "which stocks rank best if you want to try with pretend money."),
+        ("3 to 7 days", "Savings if you cannot accept a loss. Otherwise pick from the odds above: nearly a coin toss "
+                        "over so few days, so keep the amount small."),
         ("30 days", f"Savings, unless you can accept a loss. An index fund is the best guess for a gain: from a "
                     f"market like today's it rose {_pct(state['chance_up'])} of the time, but 1 month in 20 lost "
                     f"{_pct(-state['bad_month'])} or more."),

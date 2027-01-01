@@ -141,8 +141,10 @@ class SuggestionORM(Base):
     momentum_6m       = Column(Float, nullable=True)
     earnings_surprise = Column(Float, nullable=True)         # percent
     earnings_in_days  = Column(Float, nullable=True)
+    reasons           = Column(Text, nullable=True)          # JSON: what moved its rank up and down
     actual_return     = Column(Float, nullable=True)         # NULL until the horizon has passed
     average_return    = Column(Float, nullable=True)         # all ranked stocks, same period
+    index_return      = Column(Float, nullable=True)         # S&P 500 index fund, same period
 
     __table_args__ = (
         Index("ix_suggestion_horizon_bar", "horizon_days", "bar_at"),

@@ -93,10 +93,11 @@ def _migrate(engine, url: str) -> None:
                     conn.commit()
                     logger.info("Migration: added predictions.%s", col)
 
-            if "blocks" not in _sqlite_cols("suggestions"):
-                conn.execute(_text("ALTER TABLE suggestions ADD COLUMN blocks VARCHAR(50)"))
-                conn.commit()
-                logger.info("Migration: added suggestions.blocks")
+            for col, typedef in (("blocks", "VARCHAR(50)"), ("index_return", "FLOAT"), ("reasons", "TEXT")):
+                if col not in _sqlite_cols("suggestions"):
+                    conn.execute(_text(f"ALTER TABLE suggestions ADD COLUMN {col} {typedef}"))
+                    conn.commit()
+                    logger.info("Migration: added suggestions.%s", col)
 
             # ticker_weights table
             wt_cols = _sqlite_cols("ticker_weights")
@@ -139,10 +140,11 @@ def _migrate(engine, url: str) -> None:
                     conn.commit()
                     logger.info("Migration: added predictions.%s", col)
 
-            if not _mysql_has("suggestions", "blocks"):
-                conn.execute(_text("ALTER TABLE suggestions ADD COLUMN blocks VARCHAR(50)"))
-                conn.commit()
-                logger.info("Migration: added suggestions.blocks")
+            for col, typedef in (("blocks", "VARCHAR(50)"), ("index_return", "FLOAT"), ("reasons", "TEXT")):
+                if not _mysql_has("suggestions", col):
+                    conn.execute(_text(f"ALTER TABLE suggestions ADD COLUMN {col} {typedef}"))
+                    conn.commit()
+                    logger.info("Migration: added suggestions.%s", col)
 
             for col, typedef in [
                 ("sentiment",  "FLOAT NOT NULL DEFAULT 0.5"),

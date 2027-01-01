@@ -68,3 +68,16 @@ def test_mixes_add_up_and_leave_out_what_is_skipped(comfort):
 def test_every_time_frame_has_a_best_guess():
     rows = dict(guide.by_time(_report()))
     assert "59%" in rows["30 days"] and "11%" in rows["30 days"]
+
+
+def _option(name, gain, beat, proven=False, in_cash=False):
+    return {"days": 7, "name": name, "proven": proven, "in_cash": in_cash, "recent": {"gain": gain, "beat": beat}}
+
+
+def test_odds_rank_proven_first_and_leave_out_what_stays_in_cash():
+    report = {"odds": [_option("index", 0.58, 0), _option("picks", 0.55, 0.52), _option("spread", 0.5, 0.51, proven=True),
+                       _option("trend", 0.9, 0.6, in_cash=True)]}
+    assert [o["name"] for o in guide.ranked_odds(report, 7)] == ["spread", "index", "picks", "trend"]
+    gain, beat = guide.best_odds(report, 7)
+    assert (gain["name"], beat["name"]) == ("index", "picks")
+    assert guide.best_odds(report, 3) is None

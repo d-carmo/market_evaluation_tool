@@ -8,9 +8,9 @@ Training and testing only use a stock from the day it joined the index. Using to
 members for the past roughly doubles the apparent edge, because companies join after
 they have done well.
 
-The verdict compares picks with equally volatile stocks. The picks move more than the average
-stock, and jumpy companies that crashed out of the index are missing here, so jumpy stocks
-look better than they were. That explained over a third of the 7-day lead over the average.
+The verdict compares picks with an S&P 500 index fund over the same days, because that is what the
+money would otherwise buy. Companies that crashed out of the index are missing here, which flatters
+volatile stocks most, so picks must also beat equally volatile stocks before they count as proven.
 
 Scores are the average of several models that differ only in their random seed, and results
 cover every possible day to start. One model on every fifth day gave a lead that was partly
@@ -48,7 +48,7 @@ RANKING_FEATURES = POOLED_FEATURES + MOMENTUM_FEATURES + EARNINGS_FEATURES
 N_PICKS = 20               # best-ranked index members that count as picks
 TRADING_COST = 0.001       # assumed cost of buying and selling once
 MIN_STOCKS = 60            # fewest stocks worth ranking against each other
-_METHOD = "risk sized, fair lead, 5 seeds, every start day"   # how results were computed; other saved results are redone
+_METHOD = "against the index fund, with top picks per day, risk sized, 5 seeds, every start day"   # how results were computed; other saved results are redone
 _TRADING_DAYS = 252 / 365
 _EARNINGS_NOTICE_DAYS = 14  # report dates are public about two weeks ahead
 _MIN_TRAIN_DATES = 500
@@ -85,25 +85,25 @@ class RankingReport:
     n_dates: int
     n_stocks: int
     picks_return: float
-    average_return: float
-    edge: float               # picks minus average stock
+    index_return: float       # the index fund, same days
+    edge: float               # picks minus the index fund
     edge_low: float           # 95% range of the edge
     edge_high: float
     fair_edge: float          # picks minus equally volatile stocks
     fair_low: float
     fair_high: float
     picks_up: float           # share of picks that gained
-    average_up: float
+    average_up: float         # the same for every ranked stock
     bad_period: float         # picks' return in the worst 1 of 20 periods
     years_ahead: int
     years: int
 
     @property
     def verdict(self) -> str:
-        """How far the tested edge can be trusted after trading costs."""
-        if self.fair_low > TRADING_COST:
+        """How far the lead over the index fund can be trusted after trading costs."""
+        if self.edge_low > TRADING_COST and self.fair_edge > TRADING_COST:
             return "proven"
-        return "weak" if self.fair_edge > TRADING_COST else "none"
+        return "weak" if self.edge > TRADING_COST else "none"
 
 
 @dataclass(frozen=True)
@@ -111,8 +111,8 @@ class BlockReport(RankingReport):
     """Walk-forward results of buying one block, plus what is needed for an outlook."""
 
     chance_profit: float          # share of periods with a gain after costs
-    chance_profit_average: float  # the same for buying every ranked stock
-    chance_beat: float            # share of periods ahead of the average stock
+    chance_profit_index: float    # share of periods in which the index fund gained
+    chance_beat: float            # share of periods ahead of the index fund after costs
     low_moves: float              # worst 1 in 10 outcome, in typical moves from the mean
     high_moves: float             # best 1 in 10
 
@@ -149,6 +149,15 @@ def risk_weights(vol: pd.Series, dates: pd.Series) -> pd.Series:
     calm = 1 / vol.where(vol > 0)
     calm = calm.fillna(calm.groupby(dates).transform("median")).fillna(1.0)
     return calm / calm.groupby(dates).transform("sum")
+
+
+def holding_returns(prices: pd.DataFrame, horizon: int) -> pd.Series:
+    """What one fund earned per date, bought at the next open like the picks."""
+    dates = pd.DatetimeIndex(prices.index).tz_localize(None).normalize()
+    rows = pd.DataFrame({"ticker": "", "date": dates, "close": prices["close"].to_numpy(),
+                         "next_open": prices["open"].shift(-1).to_numpy()})
+    earned = (1 + add_forward_returns(rows, horizon)) * rows["close"] / rows["next_open"] - 1
+    return pd.Series(earned.to_numpy(), index=dates)
 
 
 def _peer_returns(scored: pd.DataFrame) -> pd.Series:
@@ -262,6 +271,13 @@ class _Ensemble:
     def predict(self, features: pd.DataFrame) -> np.ndarray:
         return np.mean([b.inplace_predict(features) for b in self._boosters], axis=0)
 
+    def effects(self, features: pd.DataFrame) -> pd.DataFrame:
+        """How much each input moved each row's score; the last one, the base, is left out."""
+        import xgboost as xgb
+        data = xgb.DMatrix(features)
+        parts = np.mean([b.predict(data, pred_contribs=True) for b in self._boosters], axis=0)
+        return pd.DataFrame(parts[:, :-1], index=features.index, columns=features.columns)
+
     def save(self, path: Path) -> None:
         path.write_text(json.dumps([json.loads(b.save_raw("json")) for b in self._boosters]))
 
@@ -311,7 +327,7 @@ def walk_forward(panel: pd.DataFrame, returns: pd.Series, horizon: int) -> pd.Da
 
 def summarise(scored: pd.DataFrame, horizon: int, data_until: str,
               block: Block | None = None) -> RankingReport:
-    """What the top picks, or a block, earned compared with the average stock."""
+    """What the top picks, or a block, earned compared with the index fund (column `index`)."""
     by_date = scored.groupby("date")
     size = by_date["score"].transform("size")
     scored = scored[size >= MIN_STOCKS]
@@ -323,8 +339,8 @@ def summarise(scored: pd.DataFrame, horizon: int, data_until: str,
     top = scored[in_block(scored, block or Block(N_PICKS))]
     picks = _block_mean(top, "ret") if block else top.groupby("date")["ret"].mean()
     peers = _block_mean(top, "peers") if block else top.groupby("date")["peers"].mean()
-    average = by_date["ret"].mean()
-    edge, fair = picks - average, picks - peers
+    index = by_date["index"].first()
+    edge, fair = picks - index, picks - peers
     low, high = _block_range(edge)
     fair_low, fair_high = _block_range(fair)
     yearly = edge.groupby(edge.index.year).mean()
@@ -336,7 +352,7 @@ def summarise(scored: pd.DataFrame, horizon: int, data_until: str,
         n_dates=len(edge),
         n_stocks=int(scored["ticker"].nunique()),
         picks_return=float(picks.mean()),
-        average_return=float(average.mean()),
+        index_return=float(index.mean()),
         edge=float(edge.mean()),
         edge_low=low,
         edge_high=high,
@@ -355,15 +371,15 @@ def summarise(scored: pd.DataFrame, horizon: int, data_until: str,
     return BlockReport(
         **result,
         chance_profit=float((picks > TRADING_COST).mean()),
-        chance_profit_average=float((average > TRADING_COST).mean()),
-        chance_beat=float((edge > 0).mean()),
+        chance_profit_index=float((index > 0).mean()),
+        chance_beat=float((edge > TRADING_COST).mean()),
         low_moves=float(moves.quantile(0.1)),
         high_moves=float(moves.quantile(0.9)),
     )
 
 
 def period_results(scored: pd.DataFrame) -> pd.DataFrame:
-    """Return of every block and of the average stock for every start day.
+    """Return of every block, the top picks, the average stock and the index fund for every start day.
 
     Periods with the same `start` (0 to 4) are a trading week apart.
     """
@@ -371,7 +387,9 @@ def period_results(scored: pd.DataFrame) -> pd.DataFrame:
     columns = {name: _block_mean(scored[in_block(scored, b)], "ret")
                for name, b in BLOCKS.items()}
     by_date = scored.groupby("date")
-    return pd.DataFrame({**columns, "average": by_date["ret"].mean(),
+    picks = scored[in_block(scored, Block(N_PICKS))].groupby("date")["ret"].mean()
+    return pd.DataFrame({**columns, "picks": picks, "average": by_date["ret"].mean(),
+                         "index": by_date["index"].first(),
                          "start": by_date["date_no"].first() % _CHAIN_STEP})
 
 
@@ -393,11 +411,14 @@ class RankingModel:
         self.meta_path = self.path.with_suffix(".meta.json")
         self.periods_path = self.path.with_suffix(".periods.parquet")
 
-    def train_and_save(self, panel: pd.DataFrame, sectors: dict[str, str]) -> RankingReport:
-        """Walk-forward test, then a final fit on all known outcomes."""
+    def train_and_save(self, panel: pd.DataFrame, sectors: dict[str, str],
+                       index: pd.DataFrame) -> RankingReport:
+        """Walk-forward test against the index fund's prices, then a final fit on all known outcomes."""
         returns = add_forward_returns(panel, self.horizon)
         scored = walk_forward(panel, returns, self.horizon)
         scored["sector"] = scored["ticker"].map(sectors)
+        scored["index"] = scored["date"].map(holding_returns(index, self.horizon))
+        scored = scored.dropna(subset=["index"])
         until = str(panel["date"].max().date())
         report = summarise(scored, self.horizon, until)
         blocks = {name: asdict(summarise(scored, self.horizon, until, block))
@@ -421,7 +442,8 @@ class RankingModel:
         return meta and RankingReport(**meta["worst"])
 
     def periods(self) -> pd.DataFrame:
-        """Tested return of every holding period: one column per block, `average` and `start`."""
+        """Tested return of every holding period: one column per block, `picks`, `average`,
+        `index` and `start`."""
         return pd.read_parquet(self.periods_path)
 
     def report(self) -> RankingReport | None:
@@ -451,8 +473,14 @@ class RankingModel:
 
     def score(self, rows: pd.DataFrame) -> np.ndarray:
         """Predicted rank for each row; higher is better."""
+        return self._load().predict(rows[RANKING_FEATURES])
+
+    def effects(self, rows: pd.DataFrame) -> pd.DataFrame:
+        """How much each input moved each row's score."""
+        return self._load().effects(rows[RANKING_FEATURES])
+
+    def _load(self) -> _Ensemble:
         with _get_lock("_ranking"):
             if json.loads(self.meta_path.read_text())["sha256"] != _sha256(self.path):
                 raise MLError(f"ranking model h={self.horizon}d failed its integrity check")
-            model = _Ensemble.load(self.path)
-        return model.predict(rows[RANKING_FEATURES])
+            return _Ensemble.load(self.path)

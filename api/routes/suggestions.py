@@ -1,6 +1,7 @@
 """Ranked stock suggestions with their tested and live track record."""
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict
 from datetime import timedelta
@@ -39,15 +40,21 @@ def get_suggestions(
         report = RankingModel(Path(config.model_dir), horizon).report()
         if not rows or report is None:
             continue
+        before = repo.previous_ranks(horizon)
+        then = before[1] if before else {}
+        now = {r.ticker for r in rows if r.is_pick}
         result.append(SuggestionSetSchema(
             horizon_days=horizon, bar_at=rows[0].bar_at, generated_at=rows[0].generated_at,
             n_ranked=rows[0].n_ranked,
             tested=TrackRecordSchema(**asdict(report), verdict=report.verdict, cost=TRADING_COST),
             live=LiveRecordSchema(**repo.live_record(horizon)),
             news_until=news_until,
+            compared_with=before and before[0],
+            dropped=sorted(t for t, (_, pick) in then.items() if pick and t not in now),
             suggestions=[
                 SuggestionSchema.model_validate(r).model_copy(
-                    update={"headlines": [HeadlineSchema(**n) for n in news.get(r.ticker, [])]})
+                    update={"headlines": [HeadlineSchema(**n) for n in news.get(r.ticker, [])],
+                            "previous_rank": then.get(r.ticker, (None,))[0]})
                 for r in rows
             ],
         ))
@@ -58,10 +65,13 @@ def get_suggestions(
 def get_trade_blocks(
     db: Session = Depends(get_db), config: AppConfig = Depends(get_config),
 ) -> list[TradeBlockSchema]:
-    """Every trade block with its expected outcome. At most one is recommended."""
+    """Every trade block with its expected outcome.
+
+    Per period, the one with the largest lead over the index fund is recommended, unless none led after costs.
+    """
     repo = SuggestionRepository(db)
     companies = load_companies()
-    found, proven = [], {}
+    found = []
     for horizon in config.horizons:
         rows = repo.latest(horizon)
         for name, report in RankingModel(Path(config.model_dir), horizon).block_reports().items():
@@ -71,8 +81,6 @@ def get_trade_blocks(
             weights = block_weights(stocks)
             low, average, high = report.outlook(
                 sum(w * r.typical_move for w, r in zip(weights, stocks) if r.typical_move))
-            if report.verdict == "proven":
-                proven[len(found)] = report.fair_low
             found.append(TradeBlockSchema(
                 name=name, per_sector=BLOCKS[name].per_sector, horizon_days=horizon,
                 bar_at=stocks[0].bar_at, generated_at=stocks[0].generated_at,
@@ -83,11 +91,14 @@ def get_trade_blocks(
                 stocks=[BlockStockSchema(
                     ticker=r.ticker, rank=r.rank, price=r.price, weight=w,
                     typical_move=r.typical_move, momentum_6m=r.momentum_6m,
-                    earnings_in_days=r.earnings_in_days, **companies.get(r.ticker, {"name": r.ticker, "sector": "Unknown"}))
+                    earnings_in_days=r.earnings_in_days, reasons=json.loads(r.reasons) if r.reasons else None,
+                    **companies.get(r.ticker, {"name": r.ticker, "sector": "Unknown"}))
                     for w, r in zip(weights, stocks)],
             ))
-    if proven:
-        found[max(proven, key=proven.get)].recommended = True
+    for horizon in config.horizons:
+        ahead = [b for b in found if b.horizon_days == horizon and b.tested.verdict != "none"]
+        if ahead:
+            max(ahead, key=lambda b: (b.tested.verdict == "proven", b.tested.edge)).recommended = True
     return found
 
 

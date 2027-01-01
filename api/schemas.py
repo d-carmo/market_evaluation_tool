@@ -1,6 +1,7 @@
 """Pydantic response/request schemas for the FastAPI service."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import date, datetime
 from typing import Optional
@@ -227,6 +228,19 @@ class HeadlineSchema(BaseModel):
     url: str
 
 
+class ReasonSchema(BaseModel):
+    factor: str
+    text: str
+    share: float                        # part of all effects in the same direction
+
+
+class ReasonsSchema(BaseModel):
+    for_: list[ReasonSchema] = Field(default=[], alias="for")
+    against: list[ReasonSchema] = []
+
+    model_config = {"populate_by_name": True}
+
+
 class SuggestionSchema(BaseModel):
     ticker: str
     rank: int
@@ -238,6 +252,13 @@ class SuggestionSchema(BaseModel):
     earnings_surprise: Optional[float] = None
     earnings_in_days: Optional[float] = None
     headlines: list[HeadlineSchema] = []
+    reasons: Optional[ReasonsSchema] = None     # why the model ranks it here
+    previous_rank: Optional[int] = None         # None if it was not listed before
+
+    @field_validator("reasons", mode="before")
+    @classmethod
+    def _parse_reasons(cls, value):
+        return json.loads(value) if isinstance(value, str) else value
 
     model_config = {"from_attributes": True}
 
@@ -247,8 +268,8 @@ class TrackRecordSchema(BaseModel):
     n_dates: int
     n_stocks: int
     picks_return: float
-    average_return: float
-    edge: float
+    index_return: float                 # S&P 500 index fund, same days
+    edge: float                         # lead over the index fund
     edge_low: float
     edge_high: float
     fair_edge: float                    # lead over equally volatile stocks
@@ -266,7 +287,7 @@ class TrackRecordSchema(BaseModel):
 class LiveRecordSchema(BaseModel):
     n: int
     picks_return: Optional[float] = None
-    average_return: Optional[float] = None
+    index_return: Optional[float] = None
     picks_up: Optional[float] = None
 
 
@@ -277,6 +298,8 @@ class SuggestionSetSchema(BaseModel):
     n_ranked: int
     tested: TrackRecordSchema
     live: LiveRecordSchema
+    compared_with: Optional[datetime] = None    # price date of the ranking before this one
+    dropped: list[str] = []                     # picks then, but not now
     news_until: Optional[date] = None   # newest collected headline
     suggestions: list[SuggestionSchema]
 
@@ -291,11 +314,12 @@ class BlockStockSchema(BaseModel):
     typical_move: Optional[float] = None
     momentum_6m: Optional[float] = None
     earnings_in_days: Optional[float] = None
+    reasons: Optional[ReasonsSchema] = None
 
 
 class BlockTestSchema(TrackRecordSchema):
     chance_profit: float
-    chance_profit_average: float
+    chance_profit_index: float
     chance_beat: float
 
 
@@ -450,6 +474,29 @@ class ShortlistSchema(BaseModel):
     tested: StrategyResultSchema
 
 
+class OddsSchema(BaseModel):
+    n: int
+    gain: float                        # share of periods with a gain, after costs
+    beat: float                        # share of periods ahead of the index fund
+    same: float                        # share equal to it, because the option held the fund
+    beat_low: float
+    beat_high: float
+    average: float
+    lead: float                        # average, minus the index fund's
+    lead_low: float                    # lower end of the lead's 95% range
+    bad: float                         # worst 1 in 20
+
+
+class OptionOddsSchema(BaseModel):
+    days: int
+    name: str
+    years: int                         # length of `recent`: crypto changes faster than stocks
+    in_cash: bool                      # its rule says to stay out today
+    proven: bool                       # its lead over the index fund is beyond luck
+    recent: OddsSchema                 # last `years` years
+    longest: OddsSchema                # since 2017; crypto: last five years
+
+
 class StrategyReportSchema(BaseModel):
     generated_at: datetime
     bar_at: date
@@ -461,6 +508,7 @@ class StrategyReportSchema(BaseModel):
     companies: list[CompanySchema]
     holdings: dict[str, list[str]]
     shortlists: dict[str, ShortlistSchema] = {}
+    odds: list[OptionOddsSchema] = []
     crypto: Optional[CryptoReportSchema] = None
     paper: dict[str, str | list[str | float | None] | None]
 

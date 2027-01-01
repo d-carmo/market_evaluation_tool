@@ -209,14 +209,19 @@ against the S&P 500 (`universe.csv`) for each horizon and shows:
 
 - a **suggested trade block**: which companies to buy together, when to buy and sell, and the
   average outcome, likely range and chance of a profit measured in testing. Choose the period,
-  a focused or a sector-spread set, and the amount. Nothing is suggested unless a block passed.
+  a focused or a sector-spread set, and the amount. The block furthest ahead of an S&P 500 fund is
+  suggested for each period, unless none was ahead after costs.
+- **why each stock was picked**: what moved it up and held it back, read from the ranking model itself, and
+  how its rank changed since the previous ranking
 - the 20 best-ranked members, with normal price swing, 6-month trend and earnings information
-- what such picks earned in a walk-forward test, compared with the average stock
+- what such picks earned in a walk-forward test, compared with an S&P 500 index fund over the same days
 - recent headlines about the picks, from `news.db` (background only, not used for ranking)
 - where your own stocks rank, live results of past picks, and the crypto outlook
 
 **Strategies** compares ways of investing against simply owning an S&P 500 fund:
 
+- **Best odds** (top of the Guide) — every option for 3, 7 and 30 days with its chance of a gain and of
+  beating an S&P 500 fund over the last five years (crypto: 12 months); anything proven is marked ✅
 - **Guide** — a best guess for each strategy today: what to do, how much, when to sell and how
   sure it is, plus a starting mix for a cautious, balanced or bold investor
 - **Summary** — market light, how each strategy tested, and how it works
@@ -245,7 +250,7 @@ Headlines are not downloaded automatically. Run this daily, then reload the page
 which you can edit; add crypto launches there. Fed outcomes are filled in from the Fed's website. Add the
 next year's report and meeting dates each December. By hand: `python news_signals.py`.
 
-These tabs update daily while the API runs, with **Update now**, or with `python suggestions.py`.
+These tabs update with every price refresh while the API runs (`ANALYSIS_REFRESH_HOURS`, 3 by default), with **Update now**, or with `python suggestions.py`.
 Rankings are for research, not financial advice.
 
 Use **Manage Tickers** to add or remove symbols. Use **Analyze All** to refresh every
