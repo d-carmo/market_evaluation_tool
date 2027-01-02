@@ -607,3 +607,121 @@ class NewsReportSchema(BaseModel):
     calendar: list[CalendarEntrySchema]
     day_sizes: dict[str, dict[str, DaySizeSchema]]
     live: list[NewsCaseSchema]
+
+
+class BriefIdeaSchema(BaseModel):
+    ticker: str
+    name: str
+    chance_beat_index: int             # the AI's own estimate, percent
+    why: str
+    risk: str
+    would_change: str
+    price: Optional[float] = None
+    rank: Optional[int] = None
+    typical_move: Optional[float] = None
+
+
+class BriefHorizonSchema(BaseModel):
+    days: int
+    better_odds: str                   # index or ideas
+    chance_index_up: int
+    summary: str
+    index_gained: Optional[float] = None   # tested, past five years
+    picks_beat: Optional[float] = None
+    picks_proven: bool
+    ideas: list[BriefIdeaSchema]
+
+
+class BriefConnectionSchema(BaseModel):
+    finding: str
+    evidence: str
+    strength: str
+
+
+class BriefWatchSchema(BaseModel):
+    date: str
+    what: str
+
+
+class BriefSchema(BaseModel):
+    bar_at: datetime
+    generated_at: datetime
+    model: str
+    headline: str
+    summary: str
+    horizons: list[BriefHorizonSchema]
+    connections: list[BriefConnectionSchema]
+    crypto: str
+    watch: list[BriefWatchSchema]
+
+
+class BriefLiveSchema(BaseModel):
+    days: int
+    n: int
+    briefs: int
+    average: float
+    index_average: float
+    said: float
+    happened: float
+
+
+class PracticeScoreSchema(BaseModel):
+    days: int
+    windows: int
+    gain: float
+    index_gain: float
+    beat: float
+    ranking_beat: float
+    average: float
+    index_average: float
+    ranking_average: float
+    followed_average: float
+    lead: float
+    lead_low: float
+    lead_high: float
+    over_ranking: float
+    over_ranking_low: float
+    over_ranking_high: float
+    said: float
+    happened: float
+    error: float
+    error_flat: float
+    index_error: float
+    index_error_flat: float
+    proven: bool
+
+
+class LessonSchema(BaseModel):
+    lesson: str
+    support: str
+
+
+class LessonsPeriodSchema(BaseModel):
+    days: int
+    lead_with: float
+    lead_without: float
+
+
+class LessonsEffectSchema(BaseModel):
+    windows: int
+    periods: list[LessonsPeriodSchema]
+    used: bool                         # whether the live brief gets the lessons
+
+
+class PracticeSchema(BaseModel):
+    model: str
+    windows: int
+    first: date
+    last: date
+    lessons: list[LessonSchema]
+    lessons_effect: Optional[LessonsEffectSchema] = None
+    scores: list[PracticeScoreSchema]
+
+
+class BriefReportSchema(BaseModel):
+    enabled: bool
+    writing: bool
+    error: Optional[str] = None
+    brief: Optional[BriefSchema] = None
+    live: list[BriefLiveSchema]
+    practice: Optional[PracticeSchema] = None

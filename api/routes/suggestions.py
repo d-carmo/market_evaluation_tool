@@ -113,7 +113,8 @@ def refresh_suggestions(
 
 
 def run_update(config: AppConfig) -> None:
-    """Update suggestions, strategies and news signals in a session of its own. Never raises."""
+    """Update suggestions, strategies, news signals and the AI brief. Never raises."""
+    from api.routes.brief import run_brief
     from news_signals import update_news_signals
     from storage.session import get_session
     from strategies import update_strategies
@@ -137,3 +138,4 @@ def run_update(config: AppConfig) -> None:
         logger.error("News signals update failed: %s", exc)
     finally:
         db.close()
+    run_brief(config)

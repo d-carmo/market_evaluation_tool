@@ -744,6 +744,46 @@ Each ranking now stores what moved a stock's score, as exact additive effects of
 the average stock. On 2026-12-31 most picks shared two reasons: large daily swings and a price
 far below the one-year high. The list is then largely one bet on a rebound, which the tab says.
 
+### AI analyst on past windows (2027-01-02, live)
+`python ai_replay.py`: 57 windows from December 2021 to November 2026, 22 trading days apart so results never
+overlap. At each one the AI (Opus through Claude Code) saw the top 20 per period as known then, from a ranking
+trained on earlier years only, without names, dates or headlines. It chose 5, and was compared with what
+happened right after. After costs, in points per period:
+
+| | AI beat the fund | Top 20 beat the fund | AI's lead over the fund | AI's lead over the top 20 |
+|---|---|---|---|---|
+| 3 days | 49% | 49% | -0.04 (-0.57 to +0.51) | -0.09 (-0.44 to +0.26) |
+| 7 days | 51% | 49% | +0.35 (-0.44 to +1.12) | +0.18 (-0.40 to +0.76) |
+| 30 days | 46% | 42% | +0.08 (-1.62 to +1.75) | -0.02 (-1.41 to +1.36) |
+
+- **The AI is not a better stock picker than the ranking**, as far as 57 windows can show. Its stated chances
+  (51% on average) were no better than always saying the average. It is used to explain, not to forecast.
+- **Lessons did not help.** After every 12 windows it wrote lessons for the later ones. In the 45 windows done
+  both ways the lead was +0.03 / +0.31 / -0.16 with lessons and +0.16 / +0.67 / +0.39 without (3 / 7 / 30 days),
+  a difference within luck. The live brief only gets lessons if they improve both the picks and the
+  chances in this test; now they do not. The table is therefore the version without lessons.
+- Hidden names make it hard to remember the outcome, not impossible. News cannot be tested this way, because a
+  headline gives the date away; only the live record will show whether it helps.
+
+### Six months instead of a year, and news (2027-01-02, offline only, not in the app)
+The same test on the 36 windows all versions finished (December 2021 to January 2025). The AI's average lead
+over the fund after costs, in points:
+
+| Version | 3 days | 7 days | 30 days |
+|---|---|---|---|
+| One year, no news (live settings) | -0.45 | +0.17 | +0.01 |
+| Six months, no news | -0.51 | +0.03 | +0.34 |
+| Six months and headlines | +0.85 | +1.17 | +3.63 |
+| The same, plus how earlier picks turned out | +0.62 | +1.39 | +3.28 |
+
+- Six months is no better than a year: the differences are within luck.
+- **The gain from headlines is memory, not forecasting.** Company names were hidden and years removed, yet from the
+  headlines alone the AI named the right month in 36 of 36 windows and about 97% of the companies. For 232
+  stocks it said it remembered the next 30 days, and was right for 96%. Chosen stocks it remembered as winners
+  led by 12.8 points; those it named but did not remember led by 0.4.
+- So past headlines cannot test a model that was trained on that period. Only live briefs, or dates after a
+  model's training ended, can show whether news helps.
+
 ## Known limits
 
 - The ticker list was chosen with hindsight, which flatters every backtest here.
@@ -777,3 +817,4 @@ far below the one-year high. The list is then largely one bet on a rebound, whic
 - 2026-12-31: crypto outlook shows trend and usual range instead of unproven directions; gate fixed.
 - 2026-12-31: news, rumors, Fed decisions and economic data tested against stocks and crypto; News & events tab
   added with a live log; probabilities moved to five years.
+- 2027-01-02: AI brief added (Claude Code or a compatible API), tested with a sliding window on the past.

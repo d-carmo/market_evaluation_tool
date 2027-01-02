@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from data.models import AccuracyRecord, StoredPrediction, TickerReport
 from storage.orm_models import (
-    AccuracyORM, NewsCaseORM, PaperHoldingORM, PredictionRecord, SentimentSnapshotORM, SuggestionORM,
+    AccuracyORM, AiBriefORM, NewsCaseORM, PaperHoldingORM, PredictionRecord, SentimentSnapshotORM, SuggestionORM,
     TickerRecord, TickerWeightsORM,
 )
 
@@ -428,6 +428,38 @@ class NewsCaseRepository:
         rows = self._db.query(NewsCaseORM).order_by(NewsCaseORM.event_on.desc(), NewsCaseORM.id)
         return [{k: getattr(r, k) for k in ("pattern", "ticker", "event_on", "days", "direction", "detail",
                                             "seen_at", "result", "usual")} for r in rows]
+
+
+class BriefRepository:
+    """AI briefs and how their ideas did, scored with the results of the suggestions they chose from."""
+
+    def __init__(self, db: Session) -> None:
+        self._db = db
+
+    def latest(self) -> AiBriefORM | None:
+        return self._db.query(AiBriefORM).order_by(AiBriefORM.bar_at.desc()).first()
+
+    def save(self, brief: AiBriefORM) -> None:
+        for old in self._db.query(AiBriefORM).filter(AiBriefORM.bar_at == brief.bar_at):
+            self._db.delete(old)
+        self._db.flush()
+        self._db.add(brief)
+        self._db.commit()
+
+    def results(self) -> list[dict]:
+        """One row per finished idea: horizon, stated chance, its return and the index fund's."""
+        done = {(s.bar_at, s.horizon_days, s.ticker): s for s in self._db.query(SuggestionORM).filter(
+            SuggestionORM.actual_return.isnot(None))}
+        out = []
+        for brief in self._db.query(AiBriefORM):
+            for part in json.loads(brief.body)["horizons"]:
+                for idea in part["ideas"]:
+                    s = done.get((brief.bar_at, part["days"], idea["ticker"]))
+                    if s:
+                        out.append({"days": part["days"], "bar_at": brief.bar_at, "ticker": s.ticker,
+                                    "chance": idea["chance_beat_index"] / 100,
+                                    "result": s.actual_return, "index": s.index_return})
+        return out
 
 
 class SentimentRepository:

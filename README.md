@@ -134,6 +134,28 @@ These values are the global defaults used before enough accuracy data accumulate
 Obtain credentials at [reddit.com/prefs/apps](https://www.reddit.com/prefs/apps) —
 create a "script" type application.
 
+### AI analyst
+
+By default the brief is written by [Claude Code](https://claude.com/claude-code) on this machine in headless mode,
+using your own sign-in and plan. It gets no tools, and the prompt holds market data and headlines only. Set an
+address or a key to use another service with a Claude-compatible Messages API instead.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AI_ENABLED` | `true` | Write briefs automatically when the picks or the news change |
+| `AI_BASE_URL` | *(empty)* | Address of a Claude-compatible service; setting this or a key stops using Claude Code |
+| `AI_API_KEY` | *(empty)* | Key for that service, or for Anthropic's API when no address is set |
+| `AI_MODEL` | *(empty)* | Model name; empty means the newest Opus (`opus`, or `claude-opus-5-6` for the API) |
+| `AI_COMMAND` | `claude` | Where to find Claude Code if it is not on the `PATH` |
+| `AI_TIMEOUT_SECONDS` | `600` | How long to wait for one answer |
+
+`python ai_replay.py` tests the analyst on the past five years with a sliding window: it sees only what was known at
+the end of each window, makes its calls, and is compared with what happened right after. After every 12 windows
+it writes lessons for later windows. Each of those is also analysed without lessons, and the live brief only
+uses them if they made the calls better. Names and dates are hidden so that
+it cannot just remember. The first run makes about 110 AI calls; later runs only add new windows. Use `--restart`
+after changing the model.
+
 ### Prediction
 
 | Variable | Default | Description |
@@ -204,7 +226,11 @@ SELL) is background only: past signals did no better than the ticker's average. 
 columns show historical direction accuracy for that ticker once enough evaluations
 have accumulated.
 
-The page has four tabs. **My tickers** is the table above. **Top picks** ranks your stocks
+The page has five tabs. **AI brief** is the place to start: an AI analyst reads the rankings, tests, company
+accounts, calendar and headlines, and writes one page with its conclusion, 3 to 5 ideas per period with reasons
+and risks, what connects them, and what to watch. It may only choose from the ranked picks and only quote
+figures it was given; anything else is rejected. Its ideas are scored later against an S&P 500 fund. See
+[AI analyst](#ai-analyst). **My tickers** is the table above. **Top picks** ranks your stocks
 against the S&P 500 (`universe.csv`) for each horizon and shows:
 
 - a **suggested trade block**: which companies to buy together, when to buy and sell, and the
@@ -350,6 +376,8 @@ Full interactive docs at `http://localhost:8000/docs`.
 | `GET`  | `/strategies/` | Strategy tests, holdings, valuations, market light, paper portfolios |
 | `GET`  | `/suggestions/blocks` | Trade blocks with expected outcomes |
 | `POST` | `/suggestions/refresh` | Update the ranking in the background |
+| `GET`  | `/brief/` | AI brief with its live record and its test on past windows |
+| `POST` | `/brief/refresh` | Write a new AI brief in the background |
 | `GET`  | `/predictions/` | One latest prediction per ticker |
 | `GET`  | `/predictions/{ticker}/history` | Prediction history (default 50, max 500) |
 | `GET`  | `/accuracy/{ticker}/summary` | Direction accuracy + mean price error |

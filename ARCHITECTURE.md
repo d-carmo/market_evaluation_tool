@@ -154,6 +154,11 @@ market_evaluation_tool/
 │   ├── trainer.py              # XGBoostTrainer; TRAINING_FEATURES list (19 cols)
 │   └── __init__.py             # get_predictor(method) factory
 │
+├── ai/
+│   ├── client.py               # ask(): headless Claude Code, or a Claude-compatible API
+│   ├── brief.py                # Facts for the analyst, checks on its answer, live record
+│   └── replay.py               # Sliding-window test on the past and its lessons (ai_replay.py)
+│
 ├── accuracy/
 │   ├── evaluator.py            # check_and_evaluate(); triggers XGB + LSTM retrain
 │   ├── weight_optimizer.py     # compute_signal_weights(), compute_blend_weights()

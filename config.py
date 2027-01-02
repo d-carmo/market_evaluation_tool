@@ -57,6 +57,13 @@ class AppConfig:
     lstm_hidden_units: int = 128
     lstm_epochs: int = 50
     lstm_batch_size: int = 32
+    # AI analyst: Claude Code on this machine, unless a URL or key points elsewhere
+    ai_enabled: bool = True
+    ai_base_url: str = ""           # a Claude-compatible Messages API; empty with a key = Anthropic's
+    ai_api_key: str = ""
+    ai_model: str = ""              # empty = the newest Opus
+    ai_command: str = "claude"
+    ai_timeout_seconds: int = 600
     # Database backend — "sqlite" (default) or "mysql"
     db_type: str = "sqlite"
     database_url: str = ""          # full override; takes priority over all other db_* fields
@@ -183,6 +190,13 @@ def load_config() -> AppConfig:
         reddit_user_agent=os.getenv("REDDIT_USER_AGENT", "market_eval/2.0"),
         sentiment_enabled=sentiment_enabled,
         sentiment_ttl_hours=_get_int("SENTIMENT_TTL_HOURS", 1),
+        # AI analyst
+        ai_enabled=os.getenv("AI_ENABLED", "true").strip().lower() in ("1", "true", "yes"),
+        ai_base_url=os.getenv("AI_BASE_URL", "").strip(),
+        ai_api_key=os.getenv("AI_API_KEY", "").strip(),
+        ai_model=os.getenv("AI_MODEL", "").strip(),
+        ai_command=os.getenv("AI_COMMAND", "claude").strip(),
+        ai_timeout_seconds=_get_int("AI_TIMEOUT_SECONDS", 600),
         # LSTM
         lstm_sequence_len=_get_int("LSTM_SEQUENCE_LEN", 60),
         lstm_hidden_units=_get_int("LSTM_HIDDEN_UNITS", 128),

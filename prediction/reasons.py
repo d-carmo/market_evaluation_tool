@@ -67,6 +67,12 @@ def explain(rows: pd.DataFrame, effects: pd.DataFrame) -> list[dict]:
     return out
 
 
+def describe(rows: pd.DataFrame) -> list[list[str]]:
+    """Everything known about each row in the same words, without saying what it did to the rank."""
+    return [[text for _, words in _FACTORS.values() if "nan" not in (text := words(row))]
+            for row in rows.itertuples()]
+
+
 def _side(row, pushes: pd.Series) -> list[dict]:
     pushes = pushes[pushes > 0].sort_values(ascending=False)
     found = []

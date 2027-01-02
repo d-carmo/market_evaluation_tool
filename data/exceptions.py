@@ -32,3 +32,7 @@ class MLError(MarketToolError):
 
 class DatabaseError(MarketToolError):
     """SQLAlchemy operation failure."""
+
+
+class AIError(MarketToolError):
+    """The AI model could not be reached or gave no usable answer."""

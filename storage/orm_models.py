@@ -181,6 +181,18 @@ class NewsCaseORM(Base):
     )
 
 
+class AiBriefORM(Base):
+    """The AI analyst's brief for one price date; a newer one for the same date replaces it."""
+    __tablename__ = "ai_briefs"
+
+    id           = Column(Integer, primary_key=True, autoincrement=True)
+    bar_at       = Column(DateTime, nullable=False, unique=True)
+    generated_at = Column(DateTime, nullable=False)
+    model        = Column(String(100), nullable=False)
+    inputs       = Column(String(64), nullable=False)      # changes when the picks or the news do
+    body         = Column(Text, nullable=False)            # JSON of ai.brief.Brief
+
+
 class SentimentSnapshotORM(Base):
     """Cached sentiment snapshot persisted after each analysis call."""
     __tablename__ = "sentiment_snapshots"
